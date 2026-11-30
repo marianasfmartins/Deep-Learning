@@ -1,9 +1,11 @@
 """Train-fitted preprocessing steps for Tiny ImageNet (run after the split).
 
-Both steps learn only from the training split and then treat every split the same way:
+Both steps learn only from the training split:
 
-* ``MislabelFilter``: ``fit(train)`` builds a nearest-neighbour index over the training
-  images; ``apply(split)`` returns the split without the suspected mislabeled images.
+* ``TrainLabelCleaner``: ``clean(train)`` fixes the training labels CLIP is confident are
+  wrong, then deletes the training images the neighbour vote still flags.
+  ``filter_eval(split)`` deletes the validation/test images flagged by both CLIP and the
+  neighbour vote (neighbours from the cleaned training split); their labels are not changed.
 * ``ImageQualityPipeline``: ``fit(train)`` computes the IQR thresholds and calibrates the
   fix strengths; ``transform(split, ...)`` writes the restored images and returns the split.
 
@@ -34,77 +36,179 @@ from preprocessing_utils import (
     depixelate_image,
     enhance_contrast,
     iqr_cutoffs,
-    load_embeddings,
+    compute_clip_scores,
     measure_quality,
     psnr,
     read_rgb,
+    resnet18_embeddings,
     write_rgb,
 )
 
 
-class MislabelFilter:
-    """Remove images whose nearest training neighbours reject their label.
+class TrainLabelCleaner:
+    """Clean the labels in two steps (the plan of notebook 1.9.4 and 2.2).
 
-    Each image is compared with its ``k`` nearest **training** images (cosine distance
-    between ResNet-18 embeddings saved in Section 1.9.4). It is flagged when at least
-    ``min_disagree`` of them carry a different label (S >= 14/15 = 0.93) and at least
-    ``min_consensus`` agree on one other class (C >= 11/15, the "C >= 0.70" rule).
-    Only training labels are used, so validation and test can be filtered without
-    using their own labels' neighbourhoods or any model result.
+    **Training split** (``clean(train)``):
+
+    1. **Fix with CLIP** (``relabel``): a training image whose most probable CLIP class is
+       another class with probability >= ``clip_threshold``, while its assigned label is not
+       among CLIP's ``clip_top_k`` most probable classes, gets CLIP's class as its new label.
+    2. **Delete with the neighbour vote**: with the corrected labels, every training image
+       is compared with its ``k`` nearest training images (cosine distance between
+       ResNet-18 feature vectors). It is deleted when at least ``min_disagree`` of them
+       carry another label and at least ``min_consensus`` agree on one other class.
+
+    **Validation and test** (``filter_eval(split)``, after ``clean``): labels are never
+    changed. An image is deleted only when **both** methods flag it: CLIP's rule of step 1,
+    and the neighbour vote with its ``k`` nearest images taken from the cleaned training
+    split. Nothing is fitted on validation or test, and no model result is used.
+
+    After ``clean(train)``: ``relabelled_`` lists the fixed images (old and new label),
+    ``removed_`` the deleted ones (with their neighbour counts), ``neighbour_scores_`` the
+    vote of every training image with the corrected labels, and ``summary_`` the counts
+    (CLIP flags, neighbour flags before and after the fix, deleted).
+    ``filter_eval(split)`` returns ``(kept, removed)`` and records the split's counts in
+    ``summary_``.
     """
 
-    def __init__(self, embeddings_path=BASE / "embeddings_resnet18.npz", k=15,
-                 min_disagree=14, min_consensus=11):
-        self.embeddings_path = Path(embeddings_path)
+    def __init__(self, images_dir=RGB_IMAGES_DIR, clip_threshold=0.9, clip_top_k=5,
+                 clip_cache_path=BASE / "clip_scores.csv", k=15, min_disagree=14, min_consensus=11):
+        self.images_dir = Path(images_dir)
+        self.clip_threshold = clip_threshold
+        self.clip_top_k = clip_top_k
+        self.clip_cache_path = clip_cache_path
         self.k = k
         self.min_disagree = min_disagree
         self.min_consensus = min_consensus
 
-    def fit(self, train):
-        """Build the neighbour index over the training images and store their labels."""
-        self.train_filenames_ = train["filename"].astype(str).to_numpy()
-        self.train_classes_ = train["class_id"].astype(str).to_numpy()
-        embeddings = load_embeddings(self.embeddings_path, self.train_filenames_)
-        self.index_ = NearestNeighbors(n_neighbors=self.k + 1, metric="cosine", algorithm="brute")
-        self.index_.fit(embeddings)
-        return self
+    def clip_flags(self, split):
+        """CLIP scores of ``split`` (same row order) and the boolean CLIP flag of every row."""
+        scores = compute_clip_scores(split, images_dir=self.images_dir, cache_path=self.clip_cache_path)
+        scores = scores.set_index("filename").loc[split["filename"].astype(str).to_numpy()].reset_index()
+        flag = ((scores["clip_pred"] != scores["class_id"])
+                & (scores["clip_label_rank"] > self.clip_top_k)
+                & (scores["clip_pred_prob"] >= self.clip_threshold)).to_numpy()
+        return scores, flag
 
-    def score(self, split):
-        """S, C, the suggested class and the flag for every image of ``split``."""
-        filenames = split["filename"].astype(str).to_numpy()
-        classes = split["class_id"].astype(str).to_numpy()
-        embeddings = load_embeddings(self.embeddings_path, filenames)
-        neighbour_rows = self.index_.kneighbors(embeddings, return_distance=False)
+    def relabel(self, train):
+        """Step 1: return ``(train with CLIP's fixes, table of the relabelled images)``."""
+        train = train.reset_index(drop=True)
+        scores, fix = self.clip_flags(train)
 
+        # Every class occurs in the training split, so its description and integer label are known
+        class_info = train.drop_duplicates("class_id").set_index("class_id")
+        new_class = scores.loc[fix, "clip_pred"].to_numpy()
+        relabelled = pd.DataFrame({
+            "filename": train.loc[fix, "filename"].to_numpy(),
+            "old_class_id": train.loc[fix, "class_id"].to_numpy(),
+            "old_description": train.loc[fix, "description"].to_numpy(),
+            "new_class_id": new_class,
+            "new_description": class_info.loc[new_class, "description"].to_numpy(),
+            "clip_prob": scores.loc[fix, "clip_pred_prob"].to_numpy(),
+        })
+
+        fixed = train.copy()
+        fixed["original_class_id"] = fixed["class_id"]
+        fixed.loc[fix, "class_id"] = new_class
+        fixed.loc[fix, "description"] = class_info.loc[new_class, "description"].to_numpy()
+        if "label" in fixed.columns:
+            fixed.loc[fix, "label"] = class_info.loc[new_class, "label"].to_numpy()
+        fixed["relabelled_by_clip"] = fix
+        return fixed, relabelled
+
+    def _vote(self, filenames, classes, neighbour_lists, reference_classes):
+        """Count, for each image, how many of its neighbours carry another label."""
         rows = []
-        for filename, own_class, candidates in zip(filenames, classes, neighbour_rows):
-            # A training image is its own nearest neighbour: skip it, keep k others.
-            neighbours = [row for row in candidates if self.train_filenames_[row] != filename][: self.k]
-            neighbour_classes = self.train_classes_[neighbours]
+        for filename, own_class, neighbours in zip(filenames, classes, neighbour_lists):
+            neighbour_classes = reference_classes[neighbours]
             n_disagree = int((neighbour_classes != own_class).sum())
             other_counts = Counter(neighbour_classes[neighbour_classes != own_class])
             suggested, n_consensus = other_counts.most_common(1)[0] if other_counts else (own_class, 0)
             rows.append({
                 "filename": filename,
-                "inconsistency_score": n_disagree / self.k,
-                "consensus_ratio": n_consensus / self.k,
+                "neighbours_disagree": n_disagree,
+                "neighbours_agree_on_other": n_consensus,
                 "suggested_class": suggested,
-                "suspected_mislabel": n_disagree >= self.min_disagree and n_consensus >= self.min_consensus,
+                "flagged": n_disagree >= self.min_disagree and n_consensus >= self.min_consensus,
             })
-        return pd.DataFrame(rows, index=split.index)
+        return pd.DataFrame(rows)
 
-    def split_flagged(self, split):
-        """Return ``(kept, removed)``: the split without the flagged images, and the flagged
-        images with their scores and suggested class."""
-        scores = self.score(split)
-        flagged = scores["suspected_mislabel"]
-        removed = split.loc[flagged].join(
-            scores.loc[flagged, ["inconsistency_score", "consensus_ratio", "suggested_class"]])
-        return split.loc[~flagged].reset_index(drop=True), removed.reset_index(drop=True)
+    def clean(self, train):
+        """Run both steps and return the cleaned training split."""
+        train = train.reset_index(drop=True)
+        fixed, self.relabelled_ = self.relabel(train)
 
-    def apply(self, split):
-        """Return a copy of ``split`` without the flagged images."""
-        return self.split_flagged(split)[0]
+        filenames = fixed["filename"].astype(str).to_numpy()
+        vectors = resnet18_embeddings(filenames, self.images_dir)
+        index = NearestNeighbors(n_neighbors=self.k + 1, metric="cosine", algorithm="brute").fit(vectors)
+        candidates = index.kneighbors(vectors, return_distance=False)
+        # the image itself is not its own neighbour
+        neighbour_lists = [[j for j in row if j != position][: self.k] for position, row in enumerate(candidates)]
+
+        # the same vote with the labels before the CLIP fix, only to show what step 1 changed
+        original = train["class_id"].astype(str).to_numpy()
+        flags_before = self._vote(filenames, original, neighbour_lists, original)["flagged"].to_numpy()
+
+        corrected = fixed["class_id"].astype(str).to_numpy()
+        self.neighbour_scores_ = self._vote(filenames, corrected, neighbour_lists, corrected)
+        flagged = self.neighbour_scores_["flagged"].to_numpy()
+        self.removed_ = fixed.loc[flagged].reset_index(drop=True).merge(
+            self.neighbour_scores_.loc[flagged].drop(columns="flagged"), on="filename")
+
+        # the cleaned training images are the neighbours of validation and test images
+        self._reference = NearestNeighbors(n_neighbors=self.k, metric="cosine", algorithm="brute").fit(
+            vectors[~flagged])
+        self._reference_classes = corrected[~flagged]
+
+        self.summary_ = {"train": {
+            "before": len(train),
+            "CLIP flagged": len(self.relabelled_),
+            "relabelled by CLIP": len(self.relabelled_),
+            "neighbour flags before the fix": int(flags_before.sum()),
+            "neighbour flags after the fix": int(flagged.sum()),
+            "deleted": int(flagged.sum()),
+            "after": int((~flagged).sum()),
+        }}
+        return fixed.loc[~flagged].reset_index(drop=True)
+
+    def filter_eval(self, split, name="evaluation"):
+        """Delete the validation/test images flagged by both CLIP and the neighbour vote.
+
+        Labels are not changed. Returns ``(kept, removed)``; ``removed`` has CLIP's
+        prediction and the neighbour counts. Call ``clean(train)`` first.
+        """
+        if not hasattr(self, "_reference"):
+            raise RuntimeError("call clean(train) before filter_eval(split)")
+        split = split.reset_index(drop=True)
+        scores, clip_flag = self.clip_flags(split)
+
+        filenames = split["filename"].astype(str).to_numpy()
+        vectors = resnet18_embeddings(filenames, self.images_dir)
+        neighbour_lists = self._reference.kneighbors(vectors, return_distance=False)
+        votes = self._vote(filenames, split["class_id"].astype(str).to_numpy(), neighbour_lists,
+                           self._reference_classes)
+        neighbour_flag = votes["flagged"].to_numpy()
+
+        delete = clip_flag & neighbour_flag
+        removed = split.loc[delete].reset_index(drop=True)
+        removed["clip_pred"] = scores.loc[delete, "clip_pred"].to_numpy()
+        removed["clip_pred_prob"] = scores.loc[delete, "clip_pred_prob"].to_numpy()
+        removed = removed.merge(votes.loc[delete].drop(columns="flagged"), on="filename")
+
+        self.summary_[name] = {
+            "before": len(split),
+            "CLIP flagged": int(clip_flag.sum()),
+            "relabelled by CLIP": 0,
+            "neighbour flags before the fix": int(neighbour_flag.sum()),
+            "neighbour flags after the fix": int(neighbour_flag.sum()),
+            "deleted": int(delete.sum()),
+            "after": int((~delete).sum()),
+        }
+        return split.loc[~delete].reset_index(drop=True), removed
+
+    def summary(self):
+        """Counts per split as a table (rows: splits)."""
+        return pd.DataFrame(self.summary_).T
 
 
 # flag name: (measure, side of the cutoff, cutoff on a log scale)

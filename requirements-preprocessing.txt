@@ -2,3 +2,4 @@
 ImageHash>=4.3,<5.0                 # perceptual hashes (1.7.2)
 opencv-python-headless>=4.8         # image reading/writing, denoising, CLAHE, filters (Section 2)
 scikit-image>=0.22                  # Richardson-Lucy deblurring (Section 2)
+open_clip_torch>=2.24               # CLIP zero-shot label check (1.9.3)

@@ -219,12 +219,15 @@ class ImageQualityPipeline:
         return self
 
     def _closest_degradation(self, clean, degrade, levels, measure, target):
-        """The degradation level whose median ``measure`` is closest to ``target`` (log scale)."""
+        """The degradation level whose median ``measure`` is closest to ``target`` (log scale).
+
+        Also returns the median ``measure`` of every level (the calibration curve).
+        """
         def median_score(level):
             return float(np.median([measure_quality(degrade(image, level))[measure] for image in clean]))
         medians = {level: median_score(level) for level in levels}
         best = min(medians, key=lambda level: abs(np.log10(medians[level] + 1e-6) - np.log10(target + 1e-6)))
-        return best, medians[best]
+        return best, medians[best], medians
 
     def _best_strength(self, clean, degraded, restore, strengths):
         """Mean PSNR before restoring and for each strength; return the best strength."""
@@ -238,8 +241,11 @@ class ImageQualityPipeline:
         return best, psnr_degraded, psnr_by_strength
 
     def _calibrate_deblur(self, clean, target_sharpness):
-        sigma, matched = self._closest_degradation(
+        sigma, matched, curve = self._closest_degradation(
             clean, add_gaussian_blur, self.blur_sigmas, "sharpness", target_sharpness)
+        # Blur sigma -> median sharpness of the blurred clean images; used to estimate
+        # each image's own blur sigma from its sharpness (``estimate_blur_sigma``)
+        self.blur_curve_ = pd.Series(curve, name="median sharpness").rename_axis("blur sigma")
         blurred = [add_gaussian_blur(image, sigma) for image in clean]
         iterations, psnr_blurred, psnr_by_iterations = self._best_strength(
             clean, blurred, lambda image, n: deblur_image(image, sigma, n), self.deblur_iterations)
@@ -257,7 +263,7 @@ class ImageQualityPipeline:
     def _calibrate_denoise(self, clean, target_noise, rng):
         def add_noise(image, sigma):
             return add_gaussian_noise(image, sigma, np.random.default_rng(self.seed))
-        sigma, matched = self._closest_degradation(
+        sigma, matched, _ = self._closest_degradation(
             clean, add_noise, self.noise_sigmas, "noise", target_noise)
         noisy = [add_gaussian_noise(image, sigma, rng) for image in clean]
         strength, psnr_noisy, psnr_by_strength = self._best_strength(
@@ -272,6 +278,18 @@ class ImageQualityPipeline:
             "PSNR restored (dB)": round(psnr_by_strength[strength], 2),
             "PSNR by strength": {k: round(v, 2) for k, v in psnr_by_strength.items()},
         }
+
+    def estimate_blur_sigma(self, sharpness):
+        """The Gaussian blur sigma whose calibration sharpness matches ``sharpness``.
+
+        Interpolates the calibration curve (``blur_curve_``) on a log scale. Sharpness
+        falls as sigma grows, so a sharper image gets a smaller sigma. Values outside
+        the curve are clipped to the smallest / largest calibrated sigma.
+        """
+        curve = self.blur_curve_.sort_values()           # increasing sharpness = decreasing sigma
+        log_sharpness = np.log10(curve.to_numpy() + 1e-6)
+        sigmas = curve.index.to_numpy(dtype=float)
+        return float(np.interp(np.log10(float(sharpness) + 1e-6), log_sharpness, sigmas))
 
     def thresholds_table(self):
         """The fitted cutoffs and how many training images each flag catches."""
@@ -289,8 +307,12 @@ class ImageQualityPipeline:
     # ---- transforming -----------------------------------------------------------
 
     def _restore(self, rgb, scores, flags, enabled):
-        """Apply the enabled fixes this image is flagged for, in a fixed order."""
-        applied = []
+        """Apply the enabled fixes this image is flagged for, in a fixed order.
+
+        Returns the image, the list of fixes applied, and the blur sigma used (NaN if
+        the image was not deblurred).
+        """
+        applied, sigma = [], np.nan
         if enabled["denoise"] and flags["noisy"]:            # before deblurring: it would amplify noise
             rgb = denoise_image(rgb, self.denoise_strength_); applied.append("denoise")
         if enabled["deblock"] and flags["compression_blocks"]:
@@ -298,26 +320,35 @@ class ImageQualityPipeline:
         if enabled["depixelate"] and flags["pixelated"]:
             rgb = depixelate_image(rgb, self.depixelate_kernel); applied.append("depixelate")
         if enabled["deblur"] and flags["blurry"]:
-            rgb = deblur_image(rgb, self.deblur_sigma_, self.deblur_iterations_); applied.append("deblur")
+            sigma = (self.estimate_blur_sigma(scores["sharpness"]) if enabled["per_image_sigma"]
+                     else self.deblur_sigma_)
+            rgb = deblur_image(rgb, sigma, self.deblur_iterations_); applied.append("deblur")
         if enabled["fix_brightness"] and (flags["very_dark"] or flags["very_bright"]):
             rgb = adjust_gamma(rgb, scores["brightness"], self.targets_["brightness"]); applied.append("gamma")
         if enabled["fix_contrast"] and flags["low_contrast"]:
             rgb = enhance_contrast(rgb, self.clahe_clip_limit); applied.append("clahe")
         if enabled["fix_contrast"] and flags["high_contrast"]:
             rgb = compress_contrast(rgb, scores["contrast"], self.targets_["contrast"]); applied.append("compress contrast")
-        return rgb, applied
+        return rgb, applied, sigma
 
     def transform(self, split, output_dir, deblur=True, denoise=True, deblock=False,
-                  depixelate=False, fix_brightness=False, fix_contrast=False, jpeg_quality=95):
+                  depixelate=False, fix_brightness=False, fix_contrast=False,
+                  per_image_sigma=True, jpeg_quality=95):
         """Restore the flagged images of ``split`` and save all its images to ``output_dir``.
 
         Deblurring and denoising are on by default. The other fixes are off by default
         because the EDA (1.8.6) found those flags to be mostly natural images (dark,
         bright, plain backgrounds) or false alarms (pixelation).
+
+        ``per_image_sigma=False`` deblurs every blurry image with the one sigma calibrated
+        on the median blurry training image. ``True`` estimates each image's own sigma
+        from its sharpness (``estimate_blur_sigma``), so lightly blurred images are not
+        over-sharpened and heavily blurred ones are not under-corrected. The sigma used
+        is stored in the ``deblur_sigma`` column.
         """
         enabled = {"deblur": deblur, "denoise": denoise, "deblock": deblock,
                    "depixelate": depixelate, "fix_brightness": fix_brightness,
-                   "fix_contrast": fix_contrast}
+                   "fix_contrast": fix_contrast, "per_image_sigma": per_image_sigma}
         output_dir = Path(output_dir)
         if output_dir.resolve() == self.images_dir.resolve():
             raise ValueError("output_dir must differ from images_dir, so a re-run never restores an image twice")
@@ -330,19 +361,22 @@ class ImageQualityPipeline:
         flags = self.flag(known)
 
         def process(name):
-            rgb, applied = self._restore(read_rgb(self.images_dir / name), known.loc[name], flags.loc[name], enabled)
+            rgb, applied, sigma = self._restore(read_rgb(self.images_dir / name), known.loc[name],
+                                                flags.loc[name], enabled)
             if applied:
                 write_rgb(output_dir / name, rgb, jpeg_quality)
             else:  # unchanged: copy the file, so it is not re-compressed
                 shutil.copyfile(self.images_dir / name, output_dir / name)
-            return "; ".join(applied)
+            return "; ".join(applied), sigma
 
         result = split.copy().reset_index(drop=True)
         for measure in QUALITY_MEASURES:
             result[f"{measure}_before"] = known[measure].to_numpy()
         for flag in QUALITY_FLAGS:
             result[f"flag_{flag}"] = flags[flag].to_numpy()
-        result["fixes_applied"] = self._map(process, filenames)
+        fixes, sigmas = zip(*self._map(process, filenames)) if filenames else ((), ())
+        result["fixes_applied"] = list(fixes)
+        result["deblur_sigma"] = list(sigmas)
         return result
 
     def evaluate(self, transformed, output_dir):

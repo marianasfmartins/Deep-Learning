@@ -1,0 +1,11 @@
+group,variant,images,median sharpness,% still blurry,median noise,% still noisy,k-NN top-1 (%),k-NN top-5 (%),seconds / image,synthetic PSNR (dB),synthetic SSIM
+blurry,as is,40,16.8,100.0,0.64,0.0,20.0,50.0,0.0,20.01,0.554
+blurry,RL 100 it (pipeline),40,146.6,82.5,0.64,0.0,32.5,50.0,0.552,21.16,0.673
+blurry,"RL 100 it, per-image sigma",40,143.3,97.5,0.61,0.0,35.0,50.0,0.558,21.5,0.684
+blurry,RL 10 it,40,40.0,100.0,0.59,0.0,22.5,45.0,0.056,20.69,0.617
+blurry,deblock + RL 100 it,40,134.1,80.0,0.6,0.0,30.0,52.5,0.555,21.05,0.655
+blurry,Wiener,40,50.7,100.0,0.59,0.0,30.0,50.0,0.006,20.93,0.64
+blurry,unsharp mask,40,46.2,100.0,0.57,0.0,25.0,50.0,0.002,20.84,0.622
+noisy,as is,40,12260.8,0.0,34.81,100.0,30.0,45.0,0.0,,
+noisy,NLM h=10 (pipeline),40,10791.5,0.0,0.94,0.0,30.0,50.0,0.012,,
+clean,as is,40,7573.2,0.0,0.82,0.0,32.5,67.5,0.0,,

@@ -125,6 +125,147 @@ def load_embeddings(path, filenames):
     return saved["embeddings"][[index[str(name)] for name in filenames]]
 
 
+# ---- Label checks: CLIP zero-shot scores and ResNet-18 feature vectors (1.9, 2.2) ----
+
+CLIP_TEMPLATES = (
+    "a photo of a {}.",
+    "a blurry photo of a {}.",
+    "a low resolution photo of a {}.",
+    "a cropped photo of a {}.",
+    "a close-up photo of a {}.",
+)
+
+
+def clip_class_name(description):
+    """The first synonym of a WordNet description ('ladybug, ladybeetle, ...' -> 'ladybug')."""
+    return str(description).split(",")[0].strip()
+
+
+class _ImageFolderRows:
+    """Minimal torch-style dataset: the images of ``filenames`` from ``images_dir``, transformed."""
+
+    def __init__(self, filenames, images_dir, transform):
+        self.filenames = [str(name) for name in filenames]
+        self.images_dir = Path(images_dir)
+        self.transform = transform
+
+    def __len__(self):
+        return len(self.filenames)
+
+    def __getitem__(self, index):
+        with Image.open(self.images_dir / self.filenames[index]) as image:
+            return self.transform(image.convert("RGB"))
+
+
+def compute_clip_scores(dataframe, images_dir=IMAGES_DIR, model_name="ViT-B-32-quickgelu", pretrained="openai",
+                        batch_size=256, num_workers=4, cache_path=None, classes=None):
+    """Zero-shot CLIP probabilities of every image for the 200 classes.
+
+    Each class is described by its first synonym in several prompt templates
+    (``CLIP_TEMPLATES``); the text embeddings of one class are averaged. Every image
+    gets a softmax over the classes. Nothing is fitted on the data, so the scores do
+    not depend on the split or on the other images' labels.
+
+    ``dataframe`` needs ``filename`` and ``class_id`` (and ``description`` unless
+    ``classes`` is given: a table with ``class_id`` and ``description`` of all classes).
+    Returns one row per image: ``clip_pred`` (most probable class), ``clip_pred_prob``,
+    ``clip_label_prob`` (probability of the assigned label) and ``clip_label_rank``
+    (1 = the assigned label is CLIP's first choice).
+
+    With ``cache_path``: if the cache holds every requested image, those rows are
+    returned without running CLIP (the rank and probability of the label are taken from
+    the cache, so ``class_id`` must be the label the cache was computed with). Otherwise
+    the scores are computed and saved there.
+    """
+    filenames = dataframe["filename"].astype(str)
+    if cache_path is not None and Path(cache_path).exists():
+        cached = pd.read_csv(cache_path)
+        cached["filename"] = cached["filename"].astype(str)
+        if set(filenames) <= set(cached["filename"]):
+            subset = cached.set_index("filename").loc[filenames.to_numpy()].reset_index()
+            if (subset["class_id"].to_numpy() != dataframe["class_id"].to_numpy()).any():
+                raise ValueError("the cached CLIP scores were computed with other labels for some images")
+            print(f"Loaded CLIP scores of {len(subset):,} images from {cache_path}")
+            return subset
+        print(f"{cache_path} does not hold all these images; computing the CLIP scores")
+
+    import open_clip
+    import torch
+    from torch.utils.data import DataLoader
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model, _, preprocess = open_clip.create_model_and_transforms(model_name, pretrained=pretrained)
+    model = model.to(device).eval()
+    tokenizer = open_clip.get_tokenizer(model_name)
+
+    if classes is None:
+        classes = dataframe[["class_id", "description"]]
+    classes = classes.drop_duplicates("class_id").sort_values("class_id")
+    class_ids = classes["class_id"].to_numpy()
+    with torch.no_grad():
+        text_features = []
+        for description in classes["description"]:
+            tokens = tokenizer([t.format(clip_class_name(description)) for t in CLIP_TEMPLATES]).to(device)
+            features = model.encode_text(tokens)
+            features = features / features.norm(dim=-1, keepdim=True)
+            mean = features.mean(dim=0)
+            text_features.append(mean / mean.norm())
+        text_features = torch.stack(text_features)
+
+    loader = DataLoader(_ImageFolderRows(filenames, images_dir, preprocess),
+                        batch_size=batch_size, num_workers=num_workers)
+    probabilities = []
+    with torch.no_grad():
+        for images in loader:
+            image_features = model.encode_image(images.to(device))
+            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+            logits = model.logit_scale.exp() * image_features @ text_features.T
+            probabilities.append(logits.softmax(dim=-1).cpu().numpy())
+    probabilities = np.concatenate(probabilities)
+
+    label_index = pd.Series(np.arange(len(class_ids)), index=class_ids)[dataframe["class_id"]].to_numpy()
+    label_prob = probabilities[np.arange(len(dataframe)), label_index]
+    result = pd.DataFrame({
+        "filename": filenames.to_numpy(),
+        "class_id": dataframe["class_id"].to_numpy(),
+        "clip_pred": class_ids[probabilities.argmax(axis=1)],
+        "clip_pred_prob": probabilities.max(axis=1),
+        "clip_label_prob": label_prob,
+        "clip_label_rank": 1 + (probabilities > label_prob[:, None]).sum(axis=1),
+    })
+    if cache_path is not None:
+        result.to_csv(cache_path, index=False)
+        print(f"Saved CLIP scores to {cache_path}")
+    return result
+
+
+def resnet18_embeddings(filenames, images_dir, batch_size=128, num_workers=0):
+    """L2-normalised 512-number feature vectors from a frozen ImageNet ResNet-18
+    (the same model and input transform as notebook 1.9.1)."""
+    import torch
+    from torch.utils.data import DataLoader
+    from torchvision import models, transforms
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    transform = transforms.Compose([
+        transforms.Resize((128, 128)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    model = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+    model.fc = torch.nn.Identity()
+    model = model.to(device).eval()
+
+    loader = DataLoader(_ImageFolderRows(filenames, images_dir, transform),
+                        batch_size=batch_size, num_workers=num_workers)
+    vectors = []
+    with torch.no_grad():
+        for images in loader:
+            features = model(images.to(device))
+            vectors.append((features / features.norm(dim=1, keepdim=True)).cpu().numpy())
+    return np.concatenate(vectors)
+
+
 def prepare_minority_training_rows(
     training_rows,
     y_train,

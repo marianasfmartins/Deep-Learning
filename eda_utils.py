@@ -13,6 +13,9 @@ from sklearn.neighbors import NearestNeighbors
 from torch.utils.data import Dataset
 
 from preprocessing_utils import (  # shared with the preprocessing pipeline
+    CLIP_TEMPLATES,
+    clip_class_name,
+    compute_clip_scores,
     iqr_cutoffs,
     measure_color_noise,
     measure_image_sharpness,

@@ -7,3 +7,5 @@ splits/
 /scratch_cnn_tuning_runs/
 # ResNet-18 embeddings: recreated by notebook section 1.9.4 (127 MB, over GitHub limit)
 embeddings_resnet18.npz
+# RGB copies of the raw images: recreated by notebook section 2.1 (162 MB)
+preprocessed_data/rgb/

@@ -193,9 +193,7 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
     num_blocks = hp.Int("conv_blocks", min_value=2, max_value=4)
     base_filters = hp.Choice("base_filters", values=[32, 64])
     kernel_size = hp.Choice("kernel_size", values=[3, 5])
-    activation = hp.Choice(
-        "activation", values=["relu", "elu", "selu", "leaky_relu"]
-    )
+    activation = hp.Choice("activation", values=["relu", "leaky_relu"])
     pooling = hp.Choice(
         "pooling",
         values=["max_pooling", "average_pooling", "global_average_pooling"],
@@ -205,15 +203,13 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
     dropout_rate = hp.Float(
         "dropout_rate", min_value=0.0, max_value=0.5, step=0.1
     )
-    use_batch_norm = hp.Boolean("batch_normalization")
-    l1 = hp.Float("l1", min_value=1e-5, max_value=1e-2, sampling="log")
-    l2 = hp.Float("l2", min_value=1e-5, max_value=1e-2, sampling="log")
+    l2 = hp.Float("l2", min_value=1e-5, max_value=1e-3, sampling="log")
     learning_rate = hp.Float(
         "learning_rate", min_value=1e-4, max_value=1e-2, sampling="log"
     )
-    optimizer_name = hp.Choice("optimizer", values=["adam", "sgd", "rmsprop"])
+    optimizer_name = hp.Choice("optimizer", values=["adam", "sgd"])
 
-    regularizer = tf.keras.regularizers.L1L2(l1=l1, l2=l2)
+    regularizer = tf.keras.regularizers.L2(l2)
     inputs = tf.keras.Input(shape=(IMAGE_SIZE, IMAGE_SIZE, 3), name="image")
     x = inputs
     for block in range(num_blocks):
@@ -226,10 +222,9 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
                 kernel_regularizer=regularizer,
                 name=f"block_{block + 1}_conv_{conv + 1}",
             )(x)
-            if use_batch_norm:
-                x = tf.keras.layers.BatchNormalization(
-                    name=f"block_{block + 1}_bn_{conv + 1}"
-                )(x)
+            x = tf.keras.layers.BatchNormalization(
+                name=f"block_{block + 1}_bn_{conv + 1}"
+            )(x)
             x = _add_activation(
                 x, activation, name=f"block_{block + 1}_activation_{conv + 1}"
             )
@@ -257,10 +252,9 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
             kernel_regularizer=regularizer,
             name=f"dense_{dense_index + 1}",
         )(x)
-        if use_batch_norm:
-            x = tf.keras.layers.BatchNormalization(
-                name=f"dense_{dense_index + 1}_bn"
-            )(x)
+        x = tf.keras.layers.BatchNormalization(
+            name=f"dense_{dense_index + 1}_bn"
+        )(x)
         x = _add_activation(
             x, activation, name=f"dense_{dense_index + 1}_activation"
         )
@@ -276,12 +270,10 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
 
     if optimizer_name == "adam":
         optimizer = tf.keras.optimizers.Adam(learning_rate=learning_rate)
-    elif optimizer_name == "sgd":
+    else:
         optimizer = tf.keras.optimizers.SGD(
             learning_rate=learning_rate, momentum=0.9
         )
-    else:
-        optimizer = tf.keras.optimizers.RMSprop(learning_rate=learning_rate)
 
     model.compile(
         optimizer=optimizer,

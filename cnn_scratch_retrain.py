@@ -97,34 +97,22 @@ def _plot_learning_curves(history: pd.DataFrame, best_epoch: int, path: Path) ->
     return True
 
 
-def retrain_best_config(
-    summary_path: Path,
-    output_dir: Path,
-    split_dir: Path = BASE / "splits",
-    images_dir: Path = BASE / "preprocessed_data" / "images",
-    epochs: int = 40,
-    patience: int = 8,
-    reduce_lr: bool = True,
-    overrides: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Rebuild the best Hyperband configuration and train it with early stopping."""
-    import keras
-    import keras_tuner as kt
-
-    start = time.time()
-    summary_path = Path(summary_path)
-    output_dir = Path(output_dir)
-    split_dir = Path(split_dir)
-    images_dir = Path(images_dir)
+def _require_empty(output_dir: Path) -> None:
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(
             f"Output directory is not empty: {output_dir}. Choose another path."
         )
 
-    source = json.loads(summary_path.read_text(encoding="utf-8"))
+
+def load_hyperparameters(
+    summary_path: Path, overrides: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Read a Hyperband or retrain summary, drop tuner/ keys and apply overrides."""
+    source = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    key = "best_hyperparameters" if "best_hyperparameters" in source else "hyperparameters"
     values = {
         name: value
-        for name, value in source["best_hyperparameters"].items()
+        for name, value in source[key].items()
         if not name.startswith("tuner/")
     }
     applied = {}
@@ -135,47 +123,48 @@ def retrain_best_config(
             )
         applied[name] = _convert_override(name, value, values[name])
     values.update(applied)
+    return values
 
+
+def train_and_evaluate(
+    hyperparameters: dict[str, Any],
+    train_ds: tf.data.Dataset,
+    val_ds: tf.data.Dataset,
+    train_eval_ds: tf.data.Dataset,
+    num_classes: int,
+    output_dir: Path,
+    epochs: int,
+    patience: int,
+    reduce_lr: bool,
+    source_summary: str,
+    overrides: dict[str, Any] | None = None,
+    expected_param_count: int | None = None,
+) -> dict[str, Any]:
+    """Build the configuration, train it, evaluate it cleanly and save the outputs."""
+    import keras
+    import keras_tuner as kt
+
+    start = time.time()
+    output_dir = Path(output_dir)
+    _require_empty(output_dir)
+    values = dict(hyperparameters)
     hp = kt.HyperParameters()
     for name, value in values.items():
         hp.Fixed(name, value)
-    batch_size = int(values["batch_size"])
-
     output_dir.mkdir(parents=True, exist_ok=True)
-    train, validation, num_classes = _load_splits(split_dir, images_dir)
-    train_base = _make_base_dataset(train, images_dir)
-    validation_base = _make_base_dataset(validation, images_dir)
-    train_ds = _make_dataset(
-        train, images_dir, batch_size=batch_size, shuffle=True, base=train_base
-    )
-    val_ds = _make_dataset(
-        validation, images_dir, batch_size=batch_size, shuffle=False,
-        base=validation_base,
-    )
-    train_eval_ds = _make_dataset(
-        train, images_dir, batch_size=batch_size, shuffle=False, base=train_base
-    )
 
     tf.keras.utils.set_random_seed(SEED)
     model = _build_model(hp, num_classes)
     param_count = int(model.count_params())
-    saved_model_path = summary_path.parent / "best_scratch_cnn.keras"
-    param_count_check = None
-    if applied:
-        print("Parameter-count check skipped because overrides were applied")
-    elif saved_model_path.is_file():
-        saved_count = int(
-            tf.keras.models.load_model(saved_model_path, compile=False).count_params()
+    if expected_param_count is not None:
+        print(
+            f"Parameter count: rebuilt {param_count:,}, expected {expected_param_count:,}"
         )
-        print(f"Parameter count: rebuilt {param_count:,}, saved {saved_count:,}")
-        if saved_count != param_count:
+        if param_count != expected_param_count:
             raise AssertionError(
-                f"Rebuilt model has {param_count} parameters but "
-                f"{saved_model_path} has {saved_count}"
+                f"Rebuilt model has {param_count} parameters, "
+                f"expected {expected_param_count}"
             )
-        param_count_check = True
-    else:
-        print(f"Parameter-count check skipped: {saved_model_path} not found")
 
     summary_lines: list[str] = []
     model.summary(print_fn=lambda text, line_break=True: summary_lines.append(text))
@@ -242,8 +231,8 @@ def retrain_best_config(
 
     summary = {
         "hyperparameters": values,
-        "overrides": applied,
-        "source_summary": str(summary_path),
+        "overrides": dict(overrides or {}),
+        "source_summary": str(source_summary),
         "epochs_requested": epochs,
         "epochs_run": len(history),
         "best_epoch": best_epoch,
@@ -266,12 +255,67 @@ def retrain_best_config(
     }
     summary_out = output_dir / "retrain_summary.json"
     summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def retrain_best_config(
+    summary_path: Path,
+    output_dir: Path,
+    split_dir: Path = BASE / "splits",
+    images_dir: Path = BASE / "preprocessed_data" / "images",
+    epochs: int = 40,
+    patience: int = 8,
+    reduce_lr: bool = True,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Rebuild the best Hyperband configuration and train it with early stopping."""
+    summary_path = Path(summary_path)
+    output_dir = Path(output_dir)
+    split_dir = Path(split_dir)
+    images_dir = Path(images_dir)
+    _require_empty(output_dir)
+
+    values = load_hyperparameters(summary_path, overrides)
+    applied = {name: values[name] for name in (overrides or {})}
+    batch_size = int(values["batch_size"])
+
+    saved_model_path = summary_path.parent / "best_scratch_cnn.keras"
+    expected_param_count = None
+    if applied:
+        print("Parameter-count check skipped because overrides were applied")
+    elif saved_model_path.is_file():
+        expected_param_count = int(
+            tf.keras.models.load_model(saved_model_path, compile=False).count_params()
+        )
+    else:
+        print(f"Parameter-count check skipped: {saved_model_path} not found")
+
+    train, validation, num_classes = _load_splits(split_dir, images_dir)
+    train_base = _make_base_dataset(train, images_dir)
+    validation_base = _make_base_dataset(validation, images_dir)
+    train_ds = _make_dataset(
+        train, images_dir, batch_size=batch_size, shuffle=True, base=train_base
+    )
+    val_ds = _make_dataset(
+        validation, images_dir, batch_size=batch_size, shuffle=False,
+        base=validation_base,
+    )
+    train_eval_ds = _make_dataset(
+        train, images_dir, batch_size=batch_size, shuffle=False, base=train_base
+    )
+
+    summary = train_and_evaluate(
+        values, train_ds, val_ds, train_eval_ds, num_classes, output_dir,
+        epochs=epochs, patience=patience, reduce_lr=reduce_lr,
+        source_summary=str(summary_path), overrides=applied,
+        expected_param_count=expected_param_count,
+    )
     return {
         "summary": summary,
-        "summary_path": summary_out,
-        "model_path": model_path,
+        "summary_path": output_dir / "retrain_summary.json",
+        "model_path": output_dir / "final_scratch_cnn.keras",
         "output_dir": output_dir,
-        "param_count_check": param_count_check,
+        "param_count_check": True if expected_param_count is not None else None,
     }
 
 

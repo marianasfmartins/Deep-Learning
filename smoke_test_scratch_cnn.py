@@ -359,6 +359,122 @@ def test_save_variation_examples() -> None:
         print(f"{variation}: {path}")
 
 
+def _retrain_dir() -> Path:
+    if "retrain_dir" not in STATE:
+        test_retrain_runs()
+    return STATE["retrain_dir"]
+
+
+class _CountCalls:
+    """Replace module.name with a wrapper that counts calls (restore afterwards)."""
+
+    def __init__(self, module: Any, name: str, fail: bool = False):
+        self.module, self.name, self.fail, self.calls = module, name, fail, 0
+        self.original = getattr(module, name)
+
+    def __enter__(self) -> "_CountCalls":
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            if self.fail:
+                raise AssertionError(f"{self.name} should not have been called")
+            return self.original(*args, **kwargs)
+
+        setattr(self.module, self.name, wrapper)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        setattr(self.module, self.name, self.original)
+
+
+def _run_variations(output_dir: Path, **kwargs: Any) -> pd.DataFrame:
+    kwargs.setdefault("summary_path", _hyperband_dir() / "best_trial_summary.json")
+    return cnn_scratch_variations.run_variations(
+        output_dir=output_dir,
+        epochs=1,
+        patience=10,
+        split_dir=_subset_dir(),
+        images_dir=IMAGES_DIR,
+        min_samples_per_class=5,
+        **kwargs,
+    )
+
+
+def test_train_and_evaluate_refactor() -> None:
+    """retrain_best_config goes through train_and_evaluate (P8 tests run above)."""
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_refactor_"))
+    with _CountCalls(cnn_scratch_retrain, "train_and_evaluate") as counter:
+        result = _retrain(output_dir=output_dir, epochs=1, patience=10)
+    assert counter.calls == 1, counter.calls
+    assert result["param_count_check"] is True
+    assert (output_dir / "retrain_summary.json").is_file()
+    from_retrain = cnn_scratch_retrain.load_hyperparameters(output_dir / "retrain_summary.json")
+    from_hyperband = cnn_scratch_retrain.load_hyperparameters(
+        _hyperband_dir() / "best_trial_summary.json"
+    )
+    assert from_retrain == from_hyperband, (from_retrain, from_hyperband)
+
+
+def test_run_variations_end_to_end() -> None:
+    """All four variations train and the results table is consistent."""
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_variation_runs_"))
+    _run_variations(output_dir)
+    table = pd.read_csv(output_dir / "variation_results.csv")
+    assert len(table) == 4, len(table)
+    assert list(table.columns) == list(cnn_scratch_variations.RESULT_COLUMNS), list(table.columns)
+    assert table["variation"].tolist() == list(cnn_scratch_variations.VARIATIONS)
+    for variation in cnn_scratch_variations.VARIATIONS:
+        assert (output_dir / variation / "retrain_summary.json").is_file(), variation
+    gap = table["train_macro_f1"] - table["val_macro_f1"]
+    assert np.allclose(table["gap"], gap, atol=1e-9), (table["gap"], gap)
+    assert table.set_index("variation").loc["oversampling", "n_train_rows"] == 1000
+    assert (output_dir / "variation_examples.png").is_file()
+    print(f"variation_examples.png: {output_dir / 'variation_examples.png'}")
+
+
+def test_baseline_from_and_skip_finished() -> None:
+    """baseline_from skips the baseline; skip_finished trains nothing; bad config raises."""
+    retrain_dir = _retrain_dir()
+    baseline = json.loads((retrain_dir / "retrain_summary.json").read_text(encoding="utf-8"))
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_variation_baseline_"))
+    with _CountCalls(cnn_scratch_variations, "train_and_evaluate") as counter:
+        table = _run_variations(output_dir, baseline_from=retrain_dir)
+    assert counter.calls == 3, counter.calls
+    assert not (output_dir / "baseline").exists()
+    assert len(table) == 4 and table["variation"].iloc[0] == "baseline"
+    row = table.iloc[0]
+    expected = {
+        "train_macro_f1": baseline["train"]["macro_f1"],
+        "val_macro_f1": baseline["validation"]["macro_f1"],
+        "gap": baseline["gap_macro_f1"],
+        "val_accuracy": baseline["validation"]["accuracy"],
+        "val_top5": baseline["validation"]["top5_accuracy"],
+        "epochs_run": baseline["epochs_run"],
+        "best_epoch": baseline["best_epoch"],
+    }
+    for column, value in expected.items():
+        assert row[column] == value, (column, row[column], value)
+    assert row["n_train_rows"] == 400, row["n_train_rows"]
+
+    with _CountCalls(cnn_scratch_variations, "train_and_evaluate", fail=True) as counter:
+        again = _run_variations(output_dir, baseline_from=retrain_dir, skip_finished=True)
+    assert counter.calls == 0
+    assert again.drop(columns="seconds").equals(table.drop(columns="seconds"))
+
+    different_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_baseline_different_"))
+    changed = dict(baseline)
+    changed["hyperparameters"] = {**baseline["hyperparameters"], "dropout_rate": 0.123}
+    (different_dir / "retrain_summary.json").write_text(json.dumps(changed), encoding="utf-8")
+    try:
+        _run_variations(
+            Path(tempfile.mkdtemp(prefix="scratch_cnn_variation_bad_")),
+            baseline_from=different_dir,
+        )
+    except ValueError as error:
+        print(f"different baseline configuration raised ValueError: {str(error)[:90]}...")
+    else:
+        raise AssertionError("different baseline configuration did not raise ValueError")
+
+
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_pipeline_end_to_end", test_pipeline_end_to_end),
     ("test_saved_model_loads", test_saved_model_loads),
@@ -372,6 +488,9 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_oversampling_counts", test_oversampling_counts),
     ("test_black_white_train_grayscale", test_black_white_train_grayscale),
     ("test_save_variation_examples", test_save_variation_examples),
+    ("test_train_and_evaluate_refactor", test_train_and_evaluate_refactor),
+    ("test_run_variations_end_to_end", test_run_variations_end_to_end),
+    ("test_baseline_from_and_skip_finished", test_baseline_from_and_skip_finished),
 ]
 
 

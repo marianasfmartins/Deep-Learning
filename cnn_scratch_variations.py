@@ -7,6 +7,8 @@ Four variations feed the same scratch CNN; only the data changes:
     black_white   grayscale images (repeated to 3 channels) in every split
 """
 
+import argparse
+import json
 import os
 
 # Albumentations checks online for a newer version on import and warns; skip it.
@@ -28,9 +30,14 @@ from cnn_scratch_hyperband import (
     _make_base_dataset,
     _make_dataset,
 )
+from cnn_scratch_retrain import load_hyperparameters, train_and_evaluate
 from preprocessing_utils import prepare_minority_training_rows
 
 VARIATIONS = ("baseline", "blur_noise", "oversampling", "black_white")
+RESULT_COLUMNS = (
+    "variation", "n_train_rows", "train_macro_f1", "val_macro_f1", "gap",
+    "val_accuracy", "val_top5", "epochs_run", "best_epoch", "seconds",
+)
 
 
 def to_grayscale_rgb(image: tf.Tensor) -> tf.Tensor:
@@ -166,3 +173,211 @@ def build_variation_datasets(
         ),
         "n_train_rows": len(train_frame),
     }
+
+
+def _result_row(variation: str, n_train_rows: int, summary: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "variation": variation,
+        "n_train_rows": int(n_train_rows),
+        "train_macro_f1": summary["train"]["macro_f1"],
+        "val_macro_f1": summary["validation"]["macro_f1"],
+        "gap": summary["gap_macro_f1"],
+        "val_accuracy": summary["validation"]["accuracy"],
+        "val_top5": summary["validation"]["top5_accuracy"],
+        "epochs_run": summary["epochs_run"],
+        "best_epoch": summary["best_epoch"],
+        "seconds": summary["seconds"],
+    }
+
+
+def save_variation_examples(
+    variations: list[str],
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    images_dir: Path,
+    path: Path,
+    min_samples_per_class: int = 200,
+) -> None:
+    """Save one row of 8 training images per variation as the model sees them."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    sample = train.sample(n=min(8, len(train)), random_state=SEED)
+    figure, axes = plt.subplots(
+        len(variations), 8, figsize=(12, 1.6 * len(variations)), squeeze=False
+    )
+    for row, variation in enumerate(variations):
+        title = variation
+        dataset = None
+        if variation == "oversampling":
+            _, copies = minority_rows(train, min_samples_per_class)
+            if len(copies):
+                dataset = minority_copies_dataset(copies.head(8), images_dir).batch(8)
+                title = "oversampling\n(copies)"
+        if dataset is None:
+            # Same 8 rows and the same shuffle for every variation.
+            tf.random.set_seed(None)
+            dataset = build_variation_datasets(
+                variation, sample, validation.head(8), images_dir, batch_size=8,
+                min_samples_per_class=min_samples_per_class,
+            )["train_ds"]
+        # Read the whole (8-image) dataset so no partly read cache is left behind.
+        images = np.concatenate([batch.numpy() for batch, _ in dataset])[:8]
+        if images.dtype != np.uint8:
+            images = np.round(images * 255.0).astype(np.uint8)
+        for column, axis in enumerate(axes[row]):
+            axis.set_xticks([])
+            axis.set_yticks([])
+            if column < len(images):
+                axis.imshow(images[column])
+            else:
+                axis.axis("off")
+        axes[row][0].set_ylabel(title, rotation=0, ha="right", va="center", fontsize=10)
+    figure.tight_layout()
+    figure.savefig(path, dpi=100)
+    plt.close(figure)
+
+
+def run_variations(
+    summary_path: Path,
+    output_dir: Path,
+    variations: tuple[str, ...] | list[str] = VARIATIONS,
+    epochs: int | None = None,
+    patience: int | None = None,
+    reduce_lr: bool | None = None,
+    baseline_from: Path | None = None,
+    skip_finished: bool = False,
+    split_dir: Path = BASE / "splits",
+    images_dir: Path = BASE / "preprocessed_data" / "images",
+    min_samples_per_class: int = 200,
+) -> pd.DataFrame:
+    """Train the same configuration on each data variation and tabulate the scores."""
+    summary_path = Path(summary_path)
+    output_dir = Path(output_dir)
+    images_dir = Path(images_dir)
+    unknown = [name for name in variations if name not in VARIATIONS]
+    if unknown:
+        raise ValueError(f"unknown variations {unknown}; choose from {VARIATIONS}")
+    if output_dir.exists() and any(output_dir.iterdir()) and not skip_finished:
+        raise FileExistsError(
+            f"Output directory is not empty: {output_dir}. Choose another path "
+            "or pass skip_finished=True to continue an earlier run."
+        )
+
+    source = json.loads(summary_path.read_text(encoding="utf-8"))
+    is_retrain = "epochs_requested" in source
+    if epochs is None:
+        epochs = int(source["epochs_requested"]) if is_retrain else 40
+    if patience is None:
+        patience = int(source["patience"]) if is_retrain else 8
+    if reduce_lr is None:
+        reduce_lr = bool(source["reduce_lr"]) if is_retrain else True
+    print(f"Recipe: epochs={epochs}, patience={patience}, reduce_lr={reduce_lr}")
+
+    hyperparameters = load_hyperparameters(summary_path)
+    batch_size = int(hyperparameters["batch_size"])
+    train, validation, num_classes = _load_splits(Path(split_dir), images_dir)
+
+    rows: list[dict[str, Any]] = []
+    to_train = list(dict.fromkeys(variations))
+    if baseline_from is not None:
+        baseline_summary = json.loads(
+            (Path(baseline_from) / "retrain_summary.json").read_text(encoding="utf-8")
+        )
+        if baseline_summary["hyperparameters"] != hyperparameters:
+            raise ValueError(
+                f"{baseline_from} was trained with different hyperparameters: "
+                f"{baseline_summary['hyperparameters']} != {hyperparameters}"
+            )
+        recipe = (baseline_summary["epochs_requested"], baseline_summary["patience"],
+                  baseline_summary["reduce_lr"])
+        if recipe != (epochs, patience, reduce_lr):
+            print(
+                f"WARNING: baseline_from used epochs/patience/reduce_lr {recipe}, "
+                f"the variations use {(epochs, patience, reduce_lr)}"
+            )
+        rows.append(_result_row("baseline", len(train), baseline_summary))
+        to_train = [name for name in to_train if name != "baseline"]
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    shown = [name for name in VARIATIONS if name in to_train or (
+        name == "baseline" and baseline_from is not None)]
+    examples_path = output_dir / "variation_examples.png"
+    save_variation_examples(
+        shown, train, validation, images_dir, examples_path, min_samples_per_class
+    )
+    print(f"Example images: {examples_path}")
+
+    results_path = output_dir / "variation_results.csv"
+
+    def write_table() -> pd.DataFrame:
+        table = pd.DataFrame(rows, columns=list(RESULT_COLUMNS))
+        table.to_csv(results_path, index=False)
+        with pd.option_context("display.width", 160, "display.max_columns", None):
+            print(table.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+        return table
+
+    table = write_table() if rows else pd.DataFrame(columns=list(RESULT_COLUMNS))
+    for variation in to_train:
+        folder = output_dir / variation
+        # Build every variation's shuffle from the same seed state as a fresh
+        # process (train_and_evaluate sets the global seed, which changes it).
+        tf.random.set_seed(None)
+        datasets = build_variation_datasets(
+            variation, train, validation, images_dir, batch_size,
+            min_samples_per_class=min_samples_per_class,
+        )
+        finished = folder / "retrain_summary.json"
+        if skip_finished and finished.is_file():
+            print(f"Skipping {variation}: {finished} exists")
+            summary = json.loads(finished.read_text(encoding="utf-8"))
+            if summary["hyperparameters"] != hyperparameters:
+                raise ValueError(f"{finished} was trained with different hyperparameters")
+        else:
+            print(f"=== Training variation {variation} ({datasets['n_train_rows']} rows)")
+            summary = train_and_evaluate(
+                hyperparameters, datasets["train_ds"], datasets["val_ds"],
+                datasets["train_eval_ds"], num_classes, folder,
+                epochs=epochs, patience=patience, reduce_lr=reduce_lr,
+                source_summary=str(summary_path),
+            )
+        rows.append(_result_row(variation, datasets["n_train_rows"], summary))
+        table = write_table()
+    return table
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--summary", type=Path, required=True,
+                        help="best_trial_summary.json or retrain_summary.json")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--variations", nargs="+", default=list(VARIATIONS),
+                        choices=VARIATIONS, help="variations to run (default: all)")
+    parser.add_argument("--baseline-from", type=Path,
+                        help="finished retrain folder to use as the baseline row")
+    parser.add_argument("--skip-finished", action="store_true",
+                        help="reuse variation folders that already have results")
+    parser.add_argument("--epochs", type=int, help="default: from the summary, else 40")
+    parser.add_argument("--patience", type=int, help="default: from the summary, else 8")
+    parser.add_argument("--no-lr-schedule", action="store_true",
+                        help="disable ReduceLROnPlateau")
+    parser.add_argument("--min-samples-per-class", type=int, default=200)
+    args = parser.parse_args()
+    table = run_variations(
+        summary_path=args.summary,
+        output_dir=args.output_dir,
+        variations=args.variations,
+        epochs=args.epochs,
+        patience=args.patience,
+        reduce_lr=False if args.no_lr_schedule else None,
+        baseline_from=args.baseline_from,
+        skip_finished=args.skip_finished,
+        min_samples_per_class=args.min_samples_per_class,
+    )
+    print(f"Results: {Path(args.output_dir) / 'variation_results.csv'} ({len(table)} rows)")
+
+
+if __name__ == "__main__":
+    main()

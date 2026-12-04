@@ -23,6 +23,7 @@ import pandas as pd
 import tensorflow as tf
 
 import cnn_scratch_hyperband
+import cnn_scratch_retrain
 
 BASE = Path(__file__).resolve().parent
 SPLITS_DIR = BASE / "splits"
@@ -154,12 +155,73 @@ def test_cache_is_used() -> None:
     assert second < first, timings
 
 
+def _retrain(**kwargs: Any) -> dict[str, Any]:
+    return cnn_scratch_retrain.retrain_best_config(
+        summary_path=_hyperband_dir() / "best_trial_summary.json",
+        split_dir=_subset_dir(),
+        images_dir=IMAGES_DIR,
+        **kwargs,
+    )
+
+
+def test_retrain_runs() -> None:
+    """Retrain the best Hyperband config for 3 epochs and check every output."""
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_retrain_"))
+    result = _retrain(output_dir=output_dir, epochs=3, patience=10)
+    for name in (
+        "final_scratch_cnn.keras", "model_summary.txt", "history.csv",
+        "learning_curves.png", "retrain_summary.json",
+    ):
+        assert (output_dir / name).is_file(), f"missing {name}"
+    summary = json.loads((output_dir / "retrain_summary.json").read_text(encoding="utf-8"))
+    assert set(summary) == set(cnn_scratch_retrain.SUMMARY_KEYS), sorted(summary)
+    assert result["param_count_check"] is True, result["param_count_check"]
+    history = pd.read_csv(output_dir / "history.csv")
+    assert len(history) == summary["epochs_run"], (len(history), summary["epochs_run"])
+    train, validation = summary["train"], summary["validation"]
+    gap = train["macro_f1"] - validation["macro_f1"]
+    assert abs(summary["gap_macro_f1"] - gap) <= 1e-12, (summary["gap_macro_f1"], gap)
+    for split in (train, validation):
+        assert split["top5_accuracy"] >= split["accuracy"], split
+    cnn_scratch_retrain.print_result_lines(summary)
+    STATE["retrain_dir"] = output_dir
+
+
+def test_retrain_override_and_errors() -> None:
+    """Overrides are recorded; bad override names and non-empty folders raise."""
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_retrain_override_"))
+    _retrain(output_dir=output_dir, epochs=1, overrides={"dropout_rate": 0.1})
+    summary = json.loads((output_dir / "retrain_summary.json").read_text(encoding="utf-8"))
+    assert summary["overrides"] == {"dropout_rate": 0.1}, summary["overrides"]
+    assert summary["hyperparameters"]["dropout_rate"] == 0.1
+
+    try:
+        _retrain(
+            output_dir=Path(tempfile.mkdtemp(prefix="scratch_cnn_retrain_bad_")),
+            epochs=1,
+            overrides={"no_such_hyperparameter": 1},
+        )
+    except ValueError as error:
+        print(f"unknown override raised ValueError: {error}")
+    else:
+        raise AssertionError("unknown override name did not raise ValueError")
+
+    try:
+        _retrain(output_dir=output_dir, epochs=1)
+    except FileExistsError as error:
+        print(f"non-empty output_dir raised FileExistsError: {error}")
+    else:
+        raise AssertionError("non-empty output_dir did not raise FileExistsError")
+
+
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_pipeline_end_to_end", test_pipeline_end_to_end),
     ("test_saved_model_loads", test_saved_model_loads),
     ("test_dataset_pixels_match_direct_decode", test_dataset_pixels_match_direct_decode),
     ("test_dataset_shuffle", test_dataset_shuffle),
     ("test_cache_is_used", test_cache_is_used),
+    ("test_retrain_runs", test_retrain_runs),
+    ("test_retrain_override_and_errors", test_retrain_override_and_errors),
 ]
 
 

@@ -24,6 +24,7 @@ import tensorflow as tf
 
 import cnn_scratch_hyperband
 import cnn_scratch_retrain
+import cnn_scratch_variations
 
 BASE = Path(__file__).resolve().parent
 SPLITS_DIR = BASE / "splits"
@@ -214,6 +215,150 @@ def test_retrain_override_and_errors() -> None:
         raise AssertionError("non-empty output_dir did not raise FileExistsError")
 
 
+def _subset_frames() -> tuple[pd.DataFrame, pd.DataFrame]:
+    if "subset_frames" not in STATE:
+        train, validation, _ = cnn_scratch_hyperband._load_splits(
+            _subset_dir(), IMAGES_DIR
+        )
+        STATE["subset_frames"] = (train, validation)
+    return STATE["subset_frames"]
+
+
+def _variation(variation: str, **kwargs: Any) -> dict[str, Any]:
+    train, validation = _subset_frames()
+    kwargs.setdefault("batch_size", 64)
+    kwargs.setdefault("min_samples_per_class", 5)
+    return cnn_scratch_variations.build_variation_datasets(
+        variation, train, validation, IMAGES_DIR, **kwargs
+    )
+
+
+def _images(dataset: tf.data.Dataset, count: int | None = None) -> np.ndarray:
+    """Stack the images of a batched dataset (optionally only the first count).
+
+    The whole dataset is read so a partly read cache does not log a warning.
+    """
+    images = np.concatenate([batch.numpy() for batch, _ in dataset])
+    return images[:count]
+
+
+def _share_different(a: np.ndarray, b: np.ndarray) -> float:
+    """Share of images where at least one pixel value differs."""
+    assert a.shape == b.shape, (a.shape, b.shape)
+    return float(np.mean(np.any(a != b, axis=(1, 2, 3))))
+
+
+def _is_gray(images: np.ndarray) -> bool:
+    return bool(
+        np.array_equal(images[..., 0], images[..., 1])
+        and np.array_equal(images[..., 1], images[..., 2])
+    )
+
+
+def test_variations_validation_untouched() -> None:
+    """Validation equals baseline for blur_noise/oversampling; gray for black_white."""
+    baseline = _images(_variation("baseline")["val_ds"], 64)
+    for variation in ("blur_noise", "oversampling"):
+        other = _images(_variation(variation)["val_ds"], 64)
+        assert np.array_equal(baseline, other), f"{variation} changed validation"
+    black_white = _images(_variation("black_white")["val_ds"], 64)
+    assert _is_gray(black_white), "black_white validation is not gray"
+    assert not np.array_equal(baseline, black_white)
+
+
+def test_blur_noise_train_only() -> None:
+    """blur_noise changes ~all training images at p=1 and ~36% at p=0.2.
+
+    train_ds is shuffled, but the shuffle uses seed 42 after the augmentation
+    map, so baseline and blur_noise see the rows in the same order (checked
+    through the labels); images are compared pixel by pixel.
+    """
+
+    def first_train(variation: str, count: int, **kwargs: Any) -> tuple[np.ndarray, list[int]]:
+        dataset = _variation(variation, **kwargs)["train_ds"]
+        images, labels = [], []
+        for batch, batch_labels in dataset:
+            images.append(batch.numpy())
+            labels += batch_labels.numpy().tolist()
+        return np.concatenate(images)[:count], labels[:count]
+
+    baseline_64, labels_64 = first_train("baseline", 64)
+    strong, strong_labels = first_train("blur_noise", 64, blur_noise_p=1.0)
+    assert strong_labels == labels_64, "row order differs from baseline"
+    share = _share_different(baseline_64, strong)
+    print(f"p=1.0: {share:.1%} of the first 64 training images differ")
+    assert share > 0.9, share
+
+    baseline_200, labels_200 = first_train("baseline", 200)
+    default, default_labels = first_train("blur_noise", 200)
+    assert default_labels == labels_200, "row order differs from baseline"
+    share = _share_different(baseline_200, default)
+    print(f"p=0.2: {share:.1%} of the first 200 training images differ (expected ~36%)")
+    assert 0.2 <= share <= 0.5, share
+
+
+def test_oversampling_counts() -> None:
+    """Copies are added to reach the class floor and most are augmented."""
+    train, _ = _subset_frames()
+    datasets = _variation("oversampling", min_samples_per_class=5)
+    assert len(train) == 400, len(train)
+    assert datasets["n_train_rows"] == 400 + 600, datasets["n_train_rows"]
+
+    train_labels = _epoch_labels(datasets["train_ds"])
+    assert len(train_labels) == 1000, len(train_labels)
+    assert np.bincount(train_labels, minlength=200).tolist() == [5] * 200
+
+    train_eval = _images(datasets["train_eval_ds"])
+    assert len(train_eval) == 400, len(train_eval)
+    assert np.array_equal(train_eval, _images(_variation("baseline")["train_eval_ds"]))
+
+    _, copies = cnn_scratch_variations.minority_rows(train, 5)
+    copies_ds = cnn_scratch_variations.minority_copies_dataset(copies, IMAGES_DIR)
+    different = 0
+    for (image, label), (name, expected_label) in zip(
+        copies_ds, copies[["filename", "label"]].itertuples(index=False)
+    ):
+        assert int(label) == expected_label
+        original = tf.io.decode_jpeg(
+            tf.io.read_file(str(IMAGES_DIR / name)), channels=3
+        ).numpy()
+        different += int(not np.array_equal(image.numpy(), original))
+    share = different / len(copies)
+    print(f"{different}/{len(copies)} copies ({share:.1%}) differ from their original")
+    assert share >= 0.5, share
+
+
+def test_black_white_train_grayscale() -> None:
+    """Every training pixel of black_white has R == G == B."""
+    datasets = _variation("black_white")
+    assert _is_gray(_images(datasets["train_ds"], 64)), "train_ds is not gray"
+    assert _is_gray(_images(datasets["train_eval_ds"], 64)), "train_eval_ds is not gray"
+
+
+def test_save_variation_examples() -> None:
+    """Save 8 training images per variation as the model sees them."""
+    from PIL import Image
+
+    output_dir = Path(tempfile.mkdtemp(prefix="scratch_cnn_variations_"))
+    train, _ = _subset_frames()
+    for variation in cnn_scratch_variations.VARIATIONS:
+        if variation == "oversampling":
+            _, copies = cnn_scratch_variations.minority_rows(train, 5)
+            dataset = cnn_scratch_variations.minority_copies_dataset(
+                copies, IMAGES_DIR
+            ).batch(8)
+            images = _images(dataset, 8).astype(np.uint8)
+        else:
+            images = _images(_variation(variation)["train_ds"], 8)
+            images = np.round(images * 255.0).astype(np.uint8)
+        strip = np.concatenate(list(images), axis=1)
+        path = output_dir / f"{variation}.png"
+        Image.fromarray(strip).resize(
+            (strip.shape[1] * 3, strip.shape[0] * 3), Image.NEAREST
+        ).save(path)
+        print(f"{variation}: {path}")
+
+
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_pipeline_end_to_end", test_pipeline_end_to_end),
     ("test_saved_model_loads", test_saved_model_loads),
@@ -222,6 +367,11 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_cache_is_used", test_cache_is_used),
     ("test_retrain_runs", test_retrain_runs),
     ("test_retrain_override_and_errors", test_retrain_override_and_errors),
+    ("test_variations_validation_untouched", test_variations_validation_untouched),
+    ("test_blur_noise_train_only", test_blur_noise_train_only),
+    ("test_oversampling_counts", test_oversampling_counts),
+    ("test_black_white_train_grayscale", test_black_white_train_grayscale),
+    ("test_save_variation_examples", test_save_variation_examples),
 ]
 
 

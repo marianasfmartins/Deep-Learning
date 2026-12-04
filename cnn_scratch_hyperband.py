@@ -154,31 +154,44 @@ def _load_splits(
     return train, validation, num_classes
 
 
+def _make_base_dataset(frame: pd.DataFrame, images_dir: Path) -> tf.data.Dataset:
+    """Decode every image once and cache it in memory as uint8."""
+    paths = [str(images_dir / name) for name in frame["filename"]]
+    labels = frame["label"].to_numpy(dtype=np.int32)
+    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+
+    def decode_jpeg(path: tf.Tensor, label: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+        image = tf.io.decode_jpeg(tf.io.read_file(path), channels=3)
+        image = tf.image.resize(image, (IMAGE_SIZE, IMAGE_SIZE))
+        image = tf.cast(tf.clip_by_value(tf.round(image), 0.0, 255.0), tf.uint8)
+        return image, label
+
+    return dataset.map(decode_jpeg, num_parallel_calls=tf.data.AUTOTUNE).cache()
+
+
 def _make_dataset(
     frame: pd.DataFrame,
     images_dir: Path,
     batch_size: int,
     shuffle: bool,
+    base: tf.data.Dataset | None = None,
 ) -> tf.data.Dataset:
-    paths = [str(images_dir / name) for name in frame["filename"]]
-    labels = frame["label"].to_numpy(dtype=np.int32)
-    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+    if base is None:
+        base = _make_base_dataset(frame, images_dir)
+    dataset = base
     if shuffle:
         dataset = dataset.shuffle(
-            buffer_size=min(len(frame), 8192),
+            buffer_size=len(frame),
             seed=SEED,
             reshuffle_each_iteration=True,
         )
 
-    def decode_jpeg(path: tf.Tensor, label: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
-        image = tf.io.decode_jpeg(tf.io.read_file(path), channels=3)
-        image = tf.image.resize(image, (IMAGE_SIZE, IMAGE_SIZE))
-        image = tf.cast(image, tf.float32) / 255.0
-        return image, label
+    def normalise(images: tf.Tensor, labels: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+        return tf.cast(images, tf.float32) / 255.0, labels
 
     return (
-        dataset.map(decode_jpeg, num_parallel_calls=tf.data.AUTOTUNE)
-        .batch(batch_size)
+        dataset.batch(batch_size)
+        .map(normalise, num_parallel_calls=tf.data.AUTOTUNE)
         .prefetch(tf.data.AUTOTUNE)
     )
 
@@ -310,6 +323,8 @@ def run_hyperband(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     train, validation, num_classes = _load_splits(split_dir, images_dir)
+    train_base = _make_base_dataset(train, images_dir)
+    validation_base = _make_base_dataset(validation, images_dir)
     tf.keras.utils.set_random_seed(SEED)
 
     class ScratchCNNHyperModel(kt.HyperModel):
@@ -319,10 +334,12 @@ def run_hyperband(
         def fit(self, hp: Any, model: tf.keras.Model, *args: Any, **kwargs: Any):
             batch_size = hp.Choice("batch_size", values=[16, 32, 64])
             train_dataset = _make_dataset(
-                train, images_dir, batch_size=batch_size, shuffle=True
+                train, images_dir, batch_size=batch_size, shuffle=True,
+                base=train_base,
             )
             validation_dataset = _make_dataset(
-                validation, images_dir, batch_size=batch_size, shuffle=False
+                validation, images_dir, batch_size=batch_size, shuffle=False,
+                base=validation_base,
             )
             return model.fit(
                 train_dataset,
@@ -365,7 +382,8 @@ def run_hyperband(
 
     best_batch_size = int(best_trial.hyperparameters.get("batch_size"))
     validation_dataset = _make_dataset(
-        validation, images_dir, batch_size=best_batch_size, shuffle=False
+        validation, images_dir, batch_size=best_batch_size, shuffle=False,
+        base=validation_base,
     )
     validation_metrics = best_model.evaluate(
         validation_dataset, verbose=0, return_dict=True

@@ -93,9 +93,73 @@ def test_saved_model_loads() -> None:
     assert np.allclose(row_sums, 1.0, atol=1e-4), row_sums
 
 
+def _epoch_labels(dataset: tf.data.Dataset) -> list[int]:
+    return [int(label) for _, labels in dataset for label in labels.numpy()]
+
+
+def test_dataset_pixels_match_direct_decode() -> None:
+    """Cached uint8 images, normalised, equal a direct JPEG decode / 255."""
+    frame = pd.read_csv(_subset_dir() / "train.csv").head(16)
+    dataset = cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=16, shuffle=False
+    )
+    images, labels = next(iter(dataset))
+    assert images.dtype == tf.float32, images.dtype
+    images = images.numpy()
+    assert images.min() >= 0.0 and images.max() <= 1.0
+    expected = np.stack([
+        tf.io.decode_jpeg(tf.io.read_file(str(IMAGES_DIR / name)), channels=3).numpy()
+        / 255.0
+        for name in frame["filename"]
+    ])
+    assert images.shape == expected.shape, (images.shape, expected.shape)
+    max_difference = float(np.abs(images - expected).max())
+    assert max_difference <= 1e-6, max_difference
+    assert labels.numpy().tolist() == frame["label"].tolist()
+
+
+def test_dataset_shuffle() -> None:
+    """Epochs differ in order; a rebuilt dataset repeats epoch 1 (seed 42)."""
+    frame = pd.read_csv(_subset_dir() / "train.csv")
+    dataset = cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=64, shuffle=True
+    )
+    epoch_1 = _epoch_labels(dataset)
+    epoch_2 = _epoch_labels(dataset)
+    assert sorted(epoch_1) == sorted(epoch_2) == sorted(frame["label"].tolist())
+    assert epoch_1 != epoch_2, "epoch 2 has the same order as epoch 1"
+    rebuilt = cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=64, shuffle=True
+    )
+    assert _epoch_labels(rebuilt) == epoch_1, "rebuilt dataset changed epoch-1 order"
+
+
+def test_cache_is_used() -> None:
+    """A second full pass over up to 2,000 training images is faster."""
+    frame = pd.read_csv(SPLITS_DIR / "train.csv").head(2000)
+    dataset = cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=64, shuffle=False
+    )
+    timings = []
+    for _ in range(2):
+        start = time.perf_counter()
+        for _ in dataset:
+            pass
+        timings.append(time.perf_counter() - start)
+    first, second = timings
+    print(
+        f"{len(frame)} images: first pass {first:.2f}s, second pass {second:.2f}s, "
+        f"ratio {first / second:.1f}x"
+    )
+    assert second < first, timings
+
+
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_pipeline_end_to_end", test_pipeline_end_to_end),
     ("test_saved_model_loads", test_saved_model_loads),
+    ("test_dataset_pixels_match_direct_decode", test_dataset_pixels_match_direct_decode),
+    ("test_dataset_shuffle", test_dataset_shuffle),
+    ("test_cache_is_used", test_cache_is_used),
 ]
 
 

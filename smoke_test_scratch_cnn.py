@@ -54,6 +54,7 @@ def _subset_dir() -> Path:
 
 def _hyperband_dir() -> Path:
     if "hyperband_dir" not in STATE:
+        print("Needs the output of test_pipeline_end_to_end; running it first", flush=True)
         test_pipeline_end_to_end()
     return STATE["hyperband_dir"]
 
@@ -75,7 +76,7 @@ def test_pipeline_end_to_end() -> None:
     assert "best_hyperparameters" in summary
     assert "validation_metrics" in summary
     metrics = summary["validation_metrics"]
-    for key in ("loss", "accuracy", "macro_f1"):
+    for key in ("loss", "accuracy", "macro_f1", "top5_accuracy"):
         assert key in metrics, f"validation_metrics has no {key}: {metrics}"
     print(f"validation metrics: {metrics}")
     STATE["hyperband_dir"] = output_dir
@@ -361,6 +362,7 @@ def test_save_variation_examples() -> None:
 
 def _retrain_dir() -> Path:
     if "retrain_dir" not in STATE:
+        print("Needs the output of test_retrain_runs; running it first", flush=True)
         test_retrain_runs()
     return STATE["retrain_dir"]
 
@@ -475,6 +477,393 @@ def test_baseline_from_and_skip_finished() -> None:
         raise AssertionError("different baseline configuration did not raise ValueError")
 
 
+def _fixed_hp(values: dict[str, Any]) -> Any:
+    """HyperParameters holding fixed values (as cnn_scratch_retrain does inline)."""
+    import keras_tuner as kt
+
+    hp = kt.HyperParameters()
+    for name, value in values.items():
+        hp.Fixed(name, value)
+    return hp
+
+
+def test_macro_f1_matches_sklearn() -> None:
+    """MacroF1Score equals sklearn's macro F1 over all 200 labels."""
+    from sklearn.metrics import f1_score
+
+    rng = np.random.default_rng(SEED)
+    for n_present in (200, 150):
+        labels = rng.choice(n_present, size=2000).astype(np.int32)
+        probabilities = rng.random((2000, 200)).astype(np.float32)
+        probabilities /= probabilities.sum(axis=1, keepdims=True)
+        predictions = probabilities.argmax(axis=1)
+        expected = f1_score(
+            labels, predictions, labels=list(range(200)), average="macro",
+            zero_division=0,
+        )
+        for n_batches in (1, 4):
+            metric = cnn_scratch_hyperband.MacroF1Score(num_classes=200)
+            for y, p in zip(
+                np.array_split(labels, n_batches), np.array_split(probabilities, n_batches)
+            ):
+                metric.update_state(y, p)
+            got = float(metric.result())
+            print(
+                f"{n_present} classes present, {n_batches} batch(es): "
+                f"MacroF1Score {got:.8f}, sklearn {expected:.8f}, "
+                f"difference {abs(got - expected):.2e}"
+            )
+            assert abs(got - expected) <= 1e-6, (n_present, n_batches, got, expected)
+
+
+def test_label_smoothing_loss() -> None:
+    """SmoothedSparseCrossentropy matches the formula and the sparse loss at 0."""
+    rng = np.random.default_rng(SEED)
+    labels = rng.integers(0, 200, size=5).astype(np.int32)
+    probabilities = tf.nn.softmax(rng.normal(size=(5, 200)).astype(np.float32)).numpy()
+
+    smoothed = cnn_scratch_hyperband.SmoothedSparseCrossentropy(200, 0.1)
+    target = np.eye(200, dtype=np.float32)[labels] * (1 - 0.1) + 0.1 / 200
+    expected = float(np.mean(-np.sum(target * np.log(probabilities), axis=1)))
+    got = float(smoothed(labels, probabilities))
+    print(f"label_smoothing=0.1: loss {got:.6f}, formula {expected:.6f}")
+    assert abs(got - expected) <= 1e-5, (got, expected)
+
+    plain = cnn_scratch_hyperband.SmoothedSparseCrossentropy(200, 0.0)
+    sparse = tf.keras.losses.SparseCategoricalCrossentropy()
+    got, expected = float(plain(labels, probabilities)), float(sparse(labels, probabilities))
+    print(f"label_smoothing=0.0: loss {got:.7f}, sparse crossentropy {expected:.7f}")
+    assert abs(got - expected) <= 1e-6, (got, expected)
+
+
+def test_label_smoothing_in_model() -> None:
+    """Both smoothing values build, train a step, log top-5, and 0.1 round-trips."""
+    frame = pd.read_csv(_subset_dir() / "train.csv").head(8)
+    images, labels = next(iter(cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=8, shuffle=False
+    )))
+    counts = {}
+    for smoothing in (0.0, 0.1):
+        tf.keras.utils.set_random_seed(SEED)
+        model = cnn_scratch_hyperband._build_model(
+            _fixed_hp({"label_smoothing": smoothing}), 200
+        )
+        counts[smoothing] = model.count_params()
+        history = model.fit(images, labels, batch_size=8, epochs=1, verbose=0)
+        assert "top5_accuracy" in history.history, sorted(history.history)
+    assert counts[0.0] == counts[0.1], counts
+    assert isinstance(model.loss, cnn_scratch_hyperband.SmoothedSparseCrossentropy)
+
+    path = Path(tempfile.mkdtemp(prefix="scratch_cnn_smoothing_")) / "model.keras"
+    model.save(path)
+    loaded = tf.keras.models.load_model(path, compile=False)
+    before = model.predict(images, verbose=0)
+    after = loaded.predict(images, verbose=0)
+    difference = float(np.abs(before - after).max())
+    print(f"parameters {counts[0.1]:,} for both; saved/loaded max difference {difference:.2e}")
+    assert np.allclose(before, after, atol=1e-5), difference
+
+
+def test_old_summary_still_builds() -> None:
+    """A summary without label_smoothing builds with 0.0 and the old loss."""
+    old = {
+        "conv_blocks": 2, "base_filters": 64, "kernel_size": 5, "activation": "relu",
+        "pooling": "global_average_pooling", "dense_layers": 1, "dense_units": 256,
+        "dropout_rate": 0.4, "l2": 0.0003639800466752345,
+        "learning_rate": 0.0004123608534849254, "optimizer": "adam", "batch_size": 64,
+        "tuner/epochs": 3, "tuner/initial_epoch": 0, "tuner/bracket": 0, "tuner/round": 0,
+    }
+    summary_path = Path(tempfile.mkdtemp(prefix="scratch_cnn_old_summary_")) / "best_trial_summary.json"
+    summary_path.write_text(json.dumps({"best_hyperparameters": old}), encoding="utf-8")
+    values = cnn_scratch_retrain.load_hyperparameters(summary_path)
+    assert "label_smoothing" not in values
+    hp = _fixed_hp(values)
+    model = cnn_scratch_hyperband._build_model(hp, 200)
+    assert hp.get("label_smoothing") == 0.0, hp.get("label_smoothing")
+    assert type(model.loss) is tf.keras.losses.SparseCategoricalCrossentropy, type(model.loss)
+    assert "augmentation" not in values
+    assert hp.get("augmentation") == "none", hp.get("augmentation")
+    aug_layers = [layer.name for layer in model.layers if layer.name.startswith("aug_")]
+    assert not aug_layers, aug_layers
+    assert "residual" not in values
+    assert hp.get("residual") is False, hp.get("residual")
+    add_layers = [
+        layer.name for layer in model.layers if isinstance(layer, tf.keras.layers.Add)
+    ]
+    assert not add_layers, add_layers
+
+
+def _validation_images(count: int = 8) -> tf.Tensor:
+    frame = pd.read_csv(_subset_dir() / "val.csv").head(count)
+    batches = cnn_scratch_hyperband._make_dataset(
+        frame, IMAGES_DIR, batch_size=count, shuffle=False
+    )
+    return tf.concat([images for images, _ in batches], axis=0)
+
+
+def _augmenter(strength: str) -> tf.keras.Sequential:
+    return tf.keras.Sequential(cnn_scratch_hyperband._build_augmentation(strength))
+
+
+def test_augmentation_inactive_at_inference() -> None:
+    """Augmentation changes images only with training=True; predict is stable."""
+    images = _validation_images()
+    augmenter = _augmenter("strong")
+    inference = augmenter(images, training=False).numpy()
+    assert np.array_equal(inference, images.numpy()), "training=False changed the images"
+    training = augmenter(images, training=True).numpy()
+    assert training.shape == (8, 64, 64, 3), training.shape
+    assert not np.array_equal(training, images.numpy()), "training=True left images unchanged"
+    low, high = float(training.min()), float(training.max())
+    print(f"strong, training=True: values in [{low:.6f}, {high:.6f}]")
+    assert low >= -1e-4 and high <= 1 + 1e-4, (low, high)
+
+    model = cnn_scratch_hyperband._build_model(_fixed_hp({"augmentation": "strong"}), 200)
+    first = model.predict(images, verbose=0)
+    second = model.predict(images, verbose=0)
+    assert np.allclose(first, second, atol=1e-6), float(np.abs(first - second).max())
+
+    grid_path = Path(tempfile.mkdtemp(prefix="scratch_cnn_augmentation_")) / "augmentation_grid.png"
+    _save_augmentation_grid(images.numpy(), grid_path)
+    print(f"augmentation grid: {grid_path}")
+
+
+def _save_augmentation_grid(images: np.ndarray, path: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    rows = [
+        ("original", images),
+        ("light", _augmenter("light")(images, training=True).numpy()),
+        ("strong", _augmenter("strong")(images, training=True).numpy()),
+    ]
+    figure, axes = plt.subplots(3, 8, figsize=(12, 5))
+    for row, (title, batch) in enumerate(rows):
+        for column in range(8):
+            axis = axes[row][column]
+            axis.imshow(np.clip(batch[column], 0.0, 1.0))
+            axis.set_xticks([])
+            axis.set_yticks([])
+        axes[row][0].set_ylabel(title, rotation=0, ha="right", va="center")
+    figure.tight_layout()
+    figure.savefig(path, dpi=100)
+    plt.close(figure)
+
+
+def test_augmentation_adds_no_parameters() -> None:
+    """Augmentation layers have no weights."""
+    counts = {
+        strength: cnn_scratch_hyperband._build_model(
+            _fixed_hp({"augmentation": strength}), 200
+        ).count_params()
+        for strength in ("none", "light", "strong")
+    }
+    print(f"parameter counts: {counts}")
+    assert len(set(counts.values())) == 1, counts
+
+
+def test_save_load_with_augmentation() -> None:
+    """A model with strong augmentation saves and loads like the retrain script does."""
+    images = _validation_images()
+    for residual in (False, True):
+        model = cnn_scratch_hyperband._build_model(
+            _fixed_hp({"augmentation": "strong", "residual": residual}), 200
+        )
+        assert [layer.name for layer in model.layers[1:5]] == [
+            "aug_flip", "aug_translation", "aug_zoom", "aug_rotation"
+        ], [layer.name for layer in model.layers[:6]]
+        path = Path(tempfile.mkdtemp(prefix="scratch_cnn_augmentation_save_")) / "model.keras"
+        model.save(path)
+        loaded = tf.keras.models.load_model(path, compile=False)
+        before = model.predict(images, verbose=0)
+        after = loaded.predict(images, verbose=0)
+        difference = float(np.abs(before - after).max())
+        print(f"residual={residual}: saved/loaded max difference {difference:.2e}")
+        assert np.allclose(before, after, atol=1e-5), difference
+
+
+def _add_layers(model: tf.keras.Model) -> list[str]:
+    return [layer.name for layer in model.layers if isinstance(layer, tf.keras.layers.Add)]
+
+
+def test_residual_structure() -> None:
+    """residual=True adds one Add per block (plus 1x1 shortcuts where needed)."""
+    models = {
+        residual: cnn_scratch_hyperband._build_model(
+            _fixed_hp({"conv_blocks": 3, "residual": residual}), 200
+        )
+        for residual in (False, True)
+    }
+    on, off = models[True], models[False]
+    assert len(_add_layers(on)) == 3, _add_layers(on)
+    assert not _add_layers(off), _add_layers(off)
+    assert not [layer.name for layer in off.layers if "shortcut" in layer.name]
+    shortcuts = [layer.name for layer in on.layers if "shortcut" in layer.name]
+    print(
+        f"parameters: residual=False {off.count_params():,}, "
+        f"residual=True {on.count_params():,}"
+    )
+    print(f"Add layers: {_add_layers(on)}")
+    print(f"shortcut layers: {shortcuts}")
+    assert on.count_params() > off.count_params()
+
+
+def test_extreme_config_builds() -> None:
+    """The largest configuration builds and gives (2, 200) probabilities."""
+    model = cnn_scratch_hyperband._build_model(_fixed_hp({
+        "conv_blocks": 4, "base_filters": 64, "kernel_size": 5, "residual": True,
+        "dense_layers": 3, "dense_units": 512, "augmentation": "strong",
+        "label_smoothing": 0.1,
+    }), 200)
+    output = model.predict(_validation_images(2), verbose=0)
+    print(f"extreme configuration: {model.count_params():,} parameters, output {output.shape}")
+    assert output.shape == (2, 200), output.shape
+
+
+def test_search_space_sweep() -> None:
+    """30 random configurations of the full search space build and run."""
+    import random
+
+    import keras_tuner as kt
+
+    space_hp = kt.HyperParameters()
+    cnn_scratch_hyperband._build_model(space_hp, 200)
+    space = list(space_hp.space)
+    for parameter in space:
+        config = parameter.get_config()
+        detail = {
+            key: config[key]
+            for key in ("values", "min_value", "max_value", "step", "sampling")
+            if config.get(key) is not None
+        }
+        print(f"  {parameter.name:20} {type(parameter).__name__:8} {detail}")
+    print("  batch_size           Choice   {'values': [16, 32, 64]} (set in HyperModel.fit, not in the model)")
+
+    rng = random.Random(SEED)
+    images = np.zeros((2, 64, 64, 3), dtype=np.float32)
+    counts = []
+    for _ in range(30):
+        values = {p.name: p.random_sample(seed=rng.randint(0, 2**31 - 1)) for p in space}
+        tf.keras.backend.clear_session()
+        model = cnn_scratch_hyperband._build_model(_fixed_hp(values), 200)
+        output = model(images, training=False)
+        assert tuple(output.shape) == (2, 200), (values, output.shape)
+        counts.append(model.count_params())
+    print(
+        f"30 models: parameters min {min(counts):,}, median {int(np.median(counts)):,}, "
+        f"max {max(counts):,}"
+    )
+
+
+def test_resume() -> None:
+    """A finished search resumes without retraining; flag misuse raises."""
+    output_dir = _hyperband_dir()
+    before = pd.read_csv(output_dir / "trials.csv")
+    first_best = json.loads(
+        (output_dir / "best_trial_summary.json").read_text(encoding="utf-8")
+    )
+    for key in ("max_epochs", "hyperband_iterations", "seed"):
+        assert key in first_best, f"best_trial_summary.json has no {key}"
+    assert (first_best["max_epochs"], first_best["hyperband_iterations"], first_best["seed"]) == (3, 1, SEED)
+
+    start = time.time()
+    result = cnn_scratch_hyperband.run_hyperband(
+        split_dir=_subset_dir(), images_dir=IMAGES_DIR, output_dir=output_dir,
+        max_epochs=3, resume=True,
+    )
+    seconds = time.time() - start
+    after = pd.read_csv(output_dir / "trials.csv")
+    print(
+        f"resume took {seconds:.1f}s; trials before {len(before)}, after {len(after)}; "
+        f"best trial {first_best['best_trial_id']} -> {result['summary']['best_trial_id']}"
+    )
+    assert result["summary"]["best_trial_id"] == first_best["best_trial_id"]
+    # keras_tuner lists reloaded trials in a different order, so compare by trial_id.
+    def by_trial(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame[["trial_id", "score"]].sort_values("trial_id").reset_index(drop=True)
+
+    assert by_trial(before).equals(by_trial(after)), (by_trial(before), by_trial(after))
+    assert seconds < 60, f"resume took {seconds:.1f}s, so it probably retrained"
+
+    try:
+        cnn_scratch_hyperband.run_hyperband(
+            split_dir=_subset_dir(), images_dir=IMAGES_DIR, output_dir=output_dir,
+            max_epochs=3,
+        )
+    except FileExistsError:
+        print("non-empty folder without resume/overwrite raised FileExistsError")
+    else:
+        raise AssertionError("non-empty folder did not raise FileExistsError")
+    try:
+        cnn_scratch_hyperband.run_hyperband(
+            split_dir=_subset_dir(), images_dir=IMAGES_DIR, output_dir=output_dir,
+            max_epochs=3, resume=True, overwrite=True,
+        )
+    except ValueError:
+        print("resume=True with overwrite=True raised ValueError")
+    else:
+        raise AssertionError("resume with overwrite did not raise ValueError")
+
+
+TIME_CHECK_MODELS = {
+    "smallest": ({
+        "conv_blocks": 2, "base_filters": 32, "kernel_size": 3, "residual": False,
+        "augmentation": "none", "label_smoothing": 0.0, "dense_layers": 1,
+        "dense_units": 64,
+    }, 64),
+    "largest": ({
+        "conv_blocks": 4, "base_filters": 64, "kernel_size": 5, "residual": True,
+        "augmentation": "strong", "label_smoothing": 0.1, "dense_layers": 3,
+        "dense_units": 512,
+    }, 16),
+}
+EPOCHS_PER_ITERATION = 75  # max_epochs=9, factor=3, measured in P1
+
+
+class _EpochTimer(tf.keras.callbacks.Callback):
+    def on_train_begin(self, logs: Any = None) -> None:
+        self.seconds: list[float] = []
+
+    def on_epoch_begin(self, epoch: int, logs: Any = None) -> None:
+        self._start = time.perf_counter()
+
+    def on_epoch_end(self, epoch: int, logs: Any = None) -> None:
+        self.seconds.append(time.perf_counter() - self._start)
+
+
+def time_check(split_dir: Path = SPLITS_DIR) -> None:
+    """Time 2 epochs of the smallest and largest model on the full train/val splits."""
+    import math
+
+    train, validation, num_classes = cnn_scratch_hyperband._load_splits(split_dir, IMAGES_DIR)
+    print(f"time check on {len(train):,} training and {len(validation):,} validation images")
+    per_epoch = {}
+    for name, (values, batch_size) in TIME_CHECK_MODELS.items():
+        tf.keras.backend.clear_session()
+        tf.keras.utils.set_random_seed(SEED)
+        # Fresh caches per model, so epoch 1 includes decoding for both.
+        train_ds = cnn_scratch_hyperband._make_dataset(train, IMAGES_DIR, batch_size, shuffle=True)
+        val_ds = cnn_scratch_hyperband._make_dataset(validation, IMAGES_DIR, batch_size, shuffle=False)
+        model = cnn_scratch_hyperband._build_model(_fixed_hp(values), num_classes)
+        timer = _EpochTimer()
+        model.fit(train_ds, validation_data=val_ds, epochs=2, callbacks=[timer], verbose=2)
+        steps = math.ceil(len(train) / batch_size)
+        per_epoch[name] = timer.seconds[1]
+        print(
+            f"{name}: {model.count_params():,} parameters, batch {batch_size}, {steps} steps/epoch; "
+            f"epoch 1 (with decoding) {timer.seconds[0]:.1f}s, epoch 2 (cached) {timer.seconds[1]:.1f}s"
+        )
+        del model, train_ds, val_ds
+    for iterations in (1, 2, 3):
+        epochs = EPOCHS_PER_ITERATION * iterations
+        estimates = ", ".join(
+            f"{name} {epochs * seconds / 3600:.1f} h" for name, seconds in per_epoch.items()
+        )
+        print(f"hyperband_iterations={iterations} (max_epochs=9, {epochs} epochs): {estimates}")
+
+
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_pipeline_end_to_end", test_pipeline_end_to_end),
     ("test_saved_model_loads", test_saved_model_loads),
@@ -491,19 +880,45 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("test_train_and_evaluate_refactor", test_train_and_evaluate_refactor),
     ("test_run_variations_end_to_end", test_run_variations_end_to_end),
     ("test_baseline_from_and_skip_finished", test_baseline_from_and_skip_finished),
+    ("test_macro_f1_matches_sklearn", test_macro_f1_matches_sklearn),
+    ("test_label_smoothing_loss", test_label_smoothing_loss),
+    ("test_label_smoothing_in_model", test_label_smoothing_in_model),
+    ("test_old_summary_still_builds", test_old_summary_still_builds),
+    ("test_augmentation_inactive_at_inference", test_augmentation_inactive_at_inference),
+    ("test_augmentation_adds_no_parameters", test_augmentation_adds_no_parameters),
+    ("test_save_load_with_augmentation", test_save_load_with_augmentation),
+    ("test_residual_structure", test_residual_structure),
+    ("test_extreme_config_builds", test_extreme_config_builds),
+    ("test_search_space_sweep", test_search_space_sweep),
+    ("test_resume", test_resume),
 ]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--only", help="run only the test with this name")
+    parser.add_argument(
+        "--only", nargs="+", metavar="NAME", help="run only these tests (default: all)"
+    )
+    parser.add_argument(
+        "--time-check",
+        action="store_true",
+        help=(
+            "time 2 epochs of the smallest and largest model on the FULL train/val "
+            "splits and estimate Hyperband run times (for Colab; not run by default). "
+            "Alone it runs only the time check; with --only it runs those tests first"
+        ),
+    )
     args = parser.parse_args()
 
     tests = TESTS
     if args.only:
-        tests = [(name, test) for name, test in TESTS if name == args.only]
-        if not tests:
-            parser.error(f"unknown test {args.only}; choose from {[n for n, _ in TESTS]}")
+        known = [name for name, _ in TESTS]
+        unknown = [name for name in args.only if name not in known]
+        if unknown:
+            parser.error(f"unknown tests {unknown}; choose from {known}")
+        tests = [(name, test) for name, test in TESTS if name in args.only]
+    if args.time_check:
+        tests = (tests if args.only else []) + [("time_check", time_check)]
 
     failed = []
     for name, test in tests:

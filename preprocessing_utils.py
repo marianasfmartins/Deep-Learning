@@ -271,11 +271,20 @@ def prepare_minority_training_rows(
     y_train,
     min_samples_per_class=200,
     seed=SEED,
+    extra_per_class=0,
 ):
-    """Create marked training-only copies for classes below a count floor.
+    """Create marked training-only copies of training rows.
 
-    The returned rows identify copies with ``is_augmented`` so the modeling
-    pipeline can apply Albumentations only to those samples.
+    Two modes:
+
+    * floor (``extra_per_class=0``, the default): every class with fewer than
+      ``min_samples_per_class`` rows gets copies until it reaches that count;
+    * fixed count (``extra_per_class > 0``): every class gets exactly
+      ``extra_per_class`` copies and ``min_samples_per_class`` is not used.
+
+    Copies are sampled with replacement from the class's own rows. The returned
+    rows identify copies with ``is_augmented`` so the modeling pipeline can
+    apply Albumentations only to those samples.
     """
     required = {"filename", "label"}
     missing_columns = required - set(training_rows.columns)
@@ -284,6 +293,12 @@ def prepare_minority_training_rows(
             f"training data is missing columns: {sorted(missing_columns)}"
         )
     if (
+        isinstance(extra_per_class, bool)
+        or not isinstance(extra_per_class, (int, np.integer))
+        or extra_per_class < 0
+    ):
+        raise ValueError("extra_per_class must be a non-negative integer")
+    if extra_per_class == 0 and (
         isinstance(min_samples_per_class, bool)
         or not isinstance(min_samples_per_class, (int, np.integer))
         or min_samples_per_class <= 0
@@ -308,12 +323,16 @@ def prepare_minority_training_rows(
     additional_rows = []
     class_counts = pd.Series(y_train).value_counts()
     for label, count in class_counts.items():
-        if count >= min_samples_per_class:
+        if extra_per_class:
+            n_copies = int(extra_per_class)
+        else:
+            n_copies = int(min_samples_per_class) - int(count)
+        if n_copies <= 0:
             continue
         class_positions = np.flatnonzero(y_train == label)
         sampled_positions = rng.choice(
             class_positions,
-            size=min_samples_per_class - int(count),
+            size=n_copies,
             replace=True,
         )
         class_copies = training_rows.iloc[sampled_positions].copy()

@@ -6,6 +6,11 @@ validation splits are read.
 
     python cnn_scratch_retrain.py --summary <run>/best_trial_summary.json --output-dir <dir>
     python cnn_scratch_retrain.py --summary ... --output-dir ... --set dropout_rate=0.1
+    python cnn_scratch_retrain.py --summary ... --output-dir ... \
+        --extra-per-class 50 --cutout-fraction 0.2 --class-weight balanced
+
+The training-data flags change only the rows the model is fitted on; the clean
+train evaluation uses the original training rows and validation is untouched.
 """
 
 import argparse
@@ -20,6 +25,7 @@ import tensorflow as tf
 
 from cnn_scratch_hyperband import (
     BASE,
+    DEFAULT_CUTOUT_FRACTION,
     IMAGE_SIZE,
     SEED,
     MacroF1Score,
@@ -27,13 +33,17 @@ from cnn_scratch_hyperband import (
     _load_splits,
     _make_base_dataset,
     _make_dataset,
+    add_training_data_arguments,
+    build_training_data,
+    print_training_data,
+    training_recipe,
 )
 
 SUMMARY_KEYS = (
     "hyperparameters", "overrides", "source_summary", "epochs_requested",
     "epochs_run", "best_epoch", "patience", "reduce_lr", "seed", "param_count",
     "train", "validation", "gap_macro_f1", "weights_restored_check", "seconds",
-    "versions", "gpus",
+    "versions", "gpus", "training_data",
 )
 
 
@@ -139,8 +149,14 @@ def train_and_evaluate(
     source_summary: str,
     overrides: dict[str, Any] | None = None,
     expected_param_count: int | None = None,
+    class_weight: dict[int, float] | None = None,
+    training_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the configuration, train it, evaluate it cleanly and save the outputs."""
+    """Build the configuration, train it, evaluate it cleanly and save the outputs.
+
+    ``class_weight`` goes to ``model.fit`` only; ``training_data`` (the info of
+    build_training_data) is saved in the summary.
+    """
     import keras
     import keras_tuner as kt
 
@@ -201,6 +217,7 @@ def train_and_evaluate(
         epochs=epochs,
         callbacks=callbacks,
         verbose=2,
+        class_weight=class_weight,
     )
     history = pd.DataFrame(fit_history.history)
     best_epoch = int(history["val_macro_f1"].to_numpy().argmax()) + 1
@@ -252,6 +269,7 @@ def train_and_evaluate(
             "numpy": np.__version__,
         },
         "gpus": [device.name for device in tf.config.list_physical_devices("GPU")],
+        "training_data": training_data,
     }
     summary_out = output_dir / "retrain_summary.json"
     summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -267,6 +285,9 @@ def retrain_best_config(
     patience: int = 8,
     reduce_lr: bool = True,
     overrides: dict[str, Any] | None = None,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
+    class_weight: str = "none",
 ) -> dict[str, Any]:
     """Rebuild the best Hyperband configuration and train it with early stopping."""
     summary_path = Path(summary_path)
@@ -293,13 +314,25 @@ def retrain_best_config(
     train, validation, num_classes = _load_splits(split_dir, images_dir)
     train_base = _make_base_dataset(train, images_dir)
     validation_base = _make_base_dataset(validation, images_dir)
+    training = build_training_data(
+        train, images_dir, num_classes,
+        extra_per_class=extra_per_class,
+        cutout_fraction=cutout_fraction,
+        class_weight=class_weight,
+        train_base=train_base,
+    )
+    print_training_data(training["info"])
+    print(f"Validation rows: {len(validation):,}", flush=True)
+    _warn_if_recipe_differs(summary_path, training["info"])
     train_ds = _make_dataset(
-        train, images_dir, batch_size=batch_size, shuffle=True, base=train_base
+        training["frame"], images_dir, batch_size=batch_size, shuffle=True,
+        base=training["base"],
     )
     val_ds = _make_dataset(
         validation, images_dir, batch_size=batch_size, shuffle=False,
         base=validation_base,
     )
+    # Clean train scores: the original training rows only, no copies.
     train_eval_ds = _make_dataset(
         train, images_dir, batch_size=batch_size, shuffle=False, base=train_base
     )
@@ -309,6 +342,8 @@ def retrain_best_config(
         epochs=epochs, patience=patience, reduce_lr=reduce_lr,
         source_summary=str(summary_path), overrides=applied,
         expected_param_count=expected_param_count,
+        class_weight=training["class_weight"],
+        training_data=training["info"],
     )
     return {
         "summary": summary,
@@ -317,6 +352,19 @@ def retrain_best_config(
         "output_dir": output_dir,
         "param_count_check": True if expected_param_count is not None else None,
     }
+
+
+def _warn_if_recipe_differs(summary_path: Path, info: dict[str, Any]) -> None:
+    """Warn when the source run was trained with another training-data recipe."""
+    source = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if "training_data" not in source:
+        return
+    tuned, used = training_recipe(source["training_data"]), training_recipe(info)
+    if tuned != used:
+        print(
+            f"WARNING: {summary_path} was trained with training-data recipe {tuned}; "
+            f"this run uses {used}"
+        )
 
 
 def print_result_lines(summary: dict[str, Any]) -> None:
@@ -344,6 +392,7 @@ def main() -> None:
                         help="disable ReduceLROnPlateau")
     parser.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
                         help="override a hyperparameter (repeatable)")
+    add_training_data_arguments(parser)
     args = parser.parse_args()
 
     overrides = {}
@@ -360,8 +409,12 @@ def main() -> None:
         patience=args.patience,
         reduce_lr=not args.no_lr_schedule,
         overrides=overrides or None,
+        extra_per_class=args.extra_per_class,
+        cutout_fraction=args.cutout_fraction,
+        class_weight=args.class_weight,
     )
     print(f"Retrain summary: {result['summary_path']}")
+    print_training_data(result["summary"]["training_data"])
     print_result_lines(result["summary"])
 
 

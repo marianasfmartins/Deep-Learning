@@ -2,13 +2,20 @@
 
 Run after preprocessing has created ``splits/`` and ``preprocessed_data/images``:
     python cnn_scratch_hyperband.py --max-epochs 9
+    python cnn_scratch_hyperband.py --max-epochs 9 --extra-per-class 50 \
+        --cutout-fraction 0.2 --class-weight balanced
 
 The tuner reads only the training and validation splits. Its files are written
-to a new timestamped directory under ``scratch_cnn_tuning_runs/``.
+to a new timestamped directory under ``scratch_cnn_tuning_runs/``. The optional
+training-data recipe (extra augmented copies per class, cutout on a share of
+those copies, balanced class weights) changes only the training rows; the
+validation rows are never touched.
 """
 
 import argparse
 import json
+import math
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +28,11 @@ import tensorflow as tf
 BASE = Path(__file__).resolve().parent
 IMAGE_SIZE = 64
 SEED = 42
+
+CLASS_WEIGHT_MODES = ("none", "balanced")
+DEFAULT_CUTOUT_FRACTION = 0.2
+CUTOUT_AREA_RANGE = (0.10, 0.25)    # share of the image area erased
+CUTOUT_ASPECT_RANGE = (0.5, 2.0)    # height / width of the erased rectangle
 
 
 @tf.keras.utils.register_keras_serializable(package="TinyImageNet")
@@ -227,6 +239,279 @@ def _make_dataset(
     )
 
 
+# ---- Training-data recipe: extra augmented copies, cutout, class weights ------
+
+def _minority_copy_compose() -> Any:
+    """Albumentations pipeline for the extra copies (flip, shift/zoom/rotation,
+    brightness/contrast). Imported lazily so plain runs do not need it."""
+    os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+    import albumentations as A
+
+    return A.Compose(
+        [
+            A.HorizontalFlip(p=0.5),
+            A.Affine(
+                scale=(0.9, 1.1),
+                translate_percent=(-0.05, 0.05),
+                rotate=(-15, 15),
+                p=0.5,
+            ),
+            A.RandomBrightnessContrast(
+                brightness_limit=0.15, contrast_limit=0.15, p=0.3
+            ),
+        ],
+        seed=SEED,
+    )
+
+
+def _sample_cutout_box(
+    height: int,
+    width: int,
+    rng: np.random.Generator,
+    area_range: tuple[float, float] = CUTOUT_AREA_RANGE,
+    aspect_range: tuple[float, float] = CUTOUT_ASPECT_RANGE,
+) -> tuple[int, int, int, int]:
+    """(top, left, box_height, box_width) of a rectangle inside the image whose
+    area is within ``area_range`` of the image area (after rounding to pixels)."""
+    total = height * width
+    low, high = area_range
+    area = rng.uniform(low, high) * total
+    aspect = math.exp(rng.uniform(math.log(aspect_range[0]), math.log(aspect_range[1])))
+    min_height = max(1, math.ceil(low * total / width))
+    box_height = int(np.clip(round(math.sqrt(area * aspect)), min_height, height))
+    min_width = max(1, math.ceil(low * total / box_height))
+    max_width = min(width, math.floor(high * total / box_height))
+    if min_width > max_width:
+        raise ValueError(f"no {box_height}-pixel-high box fits {area_range} of {height}x{width}")
+    box_width = int(np.clip(round(area / box_height), min_width, max_width))
+    top = int(rng.integers(0, height - box_height + 1))
+    left = int(rng.integers(0, width - box_width + 1))
+    return top, left, box_height, box_width
+
+
+def random_erase(image: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Cutout: fill one random rectangle (10-25% of the area) with the image's
+    mean colour."""
+    top, left, box_height, box_width = _sample_cutout_box(
+        image.shape[0], image.shape[1], rng
+    )
+    mean_colour = image.reshape(-1, image.shape[-1]).mean(axis=0)
+    erased = image.copy()
+    erased[top:top + box_height, left:left + box_width] = np.round(mean_colour).astype(
+        image.dtype
+    )
+    return erased
+
+
+def oversample_training_rows(
+    train: pd.DataFrame,
+    extra_per_class: int = 0,
+    min_samples_per_class: int | None = None,
+    cutout_fraction: float = 0.0,
+    seed: int = SEED,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split prepare_minority_training_rows into (originals, copies).
+
+    ``extra_per_class > 0`` gives every class exactly that many copies;
+    otherwise ``min_samples_per_class`` is the floor mode. ``copies`` has
+    ``is_augmented=True`` and a ``cutout`` column marking the
+    ``round(cutout_fraction * len(copies))`` copies that also get cutout.
+    """
+    from preprocessing_utils import prepare_minority_training_rows
+
+    rows = prepare_minority_training_rows(
+        train,
+        train["label"].to_numpy(),
+        min_samples_per_class=min_samples_per_class,
+        seed=seed,
+        extra_per_class=extra_per_class,
+    )
+    originals = rows[~rows["is_augmented"]].reset_index(drop=True)
+    copies = rows[rows["is_augmented"]].reset_index(drop=True)
+    copies["cutout"] = False
+    n_cutout = int(round(cutout_fraction * len(copies)))
+    if n_cutout:
+        chosen = np.random.default_rng(seed + 1).choice(
+            len(copies), size=n_cutout, replace=False
+        )
+        copies.loc[chosen, "cutout"] = True
+    return originals, copies
+
+
+def augmented_copies_dataset(copies: pd.DataFrame, images_dir: Path) -> tf.data.Dataset:
+    """Unbatched (uint8 image, label) copies with a fresh augmentation per epoch.
+
+    Every copy goes through ``_minority_copy_compose``; copies whose ``cutout``
+    column is True then also get one ``random_erase`` rectangle.
+    """
+    compose = _minority_copy_compose()
+    erase_rng = np.random.default_rng(SEED + 2)
+    if "cutout" in copies.columns:
+        cutout = copies["cutout"].to_numpy(dtype=bool)
+    else:
+        cutout = np.zeros(len(copies), dtype=bool)
+    dataset = tf.data.Dataset.zip((
+        _make_base_dataset(copies, images_dir),
+        tf.data.Dataset.from_tensor_slices(cutout),
+    ))
+
+    def augment(image: np.ndarray, erase: bool) -> np.ndarray:
+        image = compose(image=image)["image"]
+        if erase:
+            image = random_erase(image, erase_rng)
+        return np.ascontiguousarray(image, dtype=np.uint8)
+
+    def map_fn(
+        image_label: tuple[tf.Tensor, tf.Tensor], erase: tf.Tensor
+    ) -> tuple[tf.Tensor, tf.Tensor]:
+        image, label = image_label
+        augmented = tf.py_function(
+            lambda x, e: augment(x.numpy(), bool(e.numpy())),
+            [image, erase],
+            Tout=tf.uint8,
+        )
+        augmented.set_shape([IMAGE_SIZE, IMAGE_SIZE, 3])
+        return augmented, label
+
+    return dataset.map(map_fn, num_parallel_calls=1)
+
+
+def balanced_class_weights(labels: np.ndarray, num_classes: int) -> dict[int, float]:
+    """sklearn-style balanced weights: N_total / (n_classes * n_c)."""
+    counts = np.bincount(np.asarray(labels, dtype=np.int64), minlength=num_classes)
+    if len(counts) != num_classes or (counts == 0).any():
+        raise ValueError("balanced class weights need every class in the training rows")
+    weights = len(labels) / (num_classes * counts)
+    return {int(label): float(weight) for label, weight in enumerate(weights)}
+
+
+def training_recipe(info: dict[str, Any] | None) -> dict[str, Any]:
+    """The settings of a training_data block (defaults for older summaries)."""
+    info = info or {}
+    return {
+        "extra_per_class": int(info.get("extra_per_class", 0)),
+        "min_samples_per_class": info.get("min_samples_per_class"),
+        "cutout_fraction": float(info.get("cutout_fraction", 0.0)),
+        "class_weight": info.get("class_weight", "none"),
+    }
+
+
+def build_training_data(
+    train: pd.DataFrame,
+    images_dir: Path,
+    num_classes: int,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
+    class_weight: str = "none",
+    min_samples_per_class: int | None = None,
+    train_base: tf.data.Dataset | None = None,
+) -> dict[str, Any]:
+    """Apply the training-data recipe to the training rows only.
+
+    Returns ``frame`` (one row per training element), ``base`` (unbatched uint8
+    dataset in the same order: originals, then augmented copies), ``class_weight``
+    (dict for ``model.fit`` or None) and ``info`` (what goes into the summaries).
+    With the defaults, ``frame`` is ``train`` and ``base`` is ``train_base``.
+    Cutout is used only on fixed-count copies (``extra_per_class > 0``).
+    """
+    if (
+        isinstance(extra_per_class, bool)
+        or not isinstance(extra_per_class, (int, np.integer))
+        or extra_per_class < 0
+    ):
+        raise ValueError("extra_per_class must be a non-negative integer")
+    if not 0.0 <= float(cutout_fraction) <= 1.0:
+        raise ValueError("cutout_fraction must be between 0 and 1")
+    if class_weight not in CLASS_WEIGHT_MODES:
+        raise ValueError(f"class_weight must be one of {CLASS_WEIGHT_MODES}")
+    if extra_per_class and min_samples_per_class is not None:
+        raise ValueError("use extra_per_class or min_samples_per_class, not both")
+    images_dir = Path(images_dir)
+    if train_base is None:
+        train_base = _make_base_dataset(train, images_dir)
+
+    effective_cutout = float(cutout_fraction) if extra_per_class else 0.0
+    frame, base = train, train_base
+    n_copies = n_cutout = 0
+    if extra_per_class or min_samples_per_class is not None:
+        originals, copies = oversample_training_rows(
+            train, extra_per_class, min_samples_per_class, effective_cutout
+        )
+        # The originals are the training rows (shuffled); reuse train_base, which
+        # holds the same images in file order, instead of caching them twice.
+        if sorted(originals["filename"]) != sorted(train["filename"]):
+            raise ValueError("oversampling originals differ from the training rows")
+        if len(copies):
+            base = train_base.concatenate(augmented_copies_dataset(copies, images_dir))
+            frame = pd.concat(
+                [train.assign(is_augmented=False, cutout=False), copies],
+                ignore_index=True,
+            )
+        n_copies, n_cutout = len(copies), int(copies["cutout"].sum())
+
+    labels = frame["label"].to_numpy(dtype=np.int64)
+    counts = np.bincount(labels, minlength=num_classes)
+    weights = None
+    if class_weight == "balanced":
+        weights = balanced_class_weights(labels, num_classes)
+    weight_values = list(weights.values()) if weights else [1.0]
+    info = {
+        **training_recipe({
+            "extra_per_class": int(extra_per_class),
+            "min_samples_per_class": (
+                None if min_samples_per_class is None else int(min_samples_per_class)
+            ),
+            "cutout_fraction": effective_cutout,
+            "class_weight": class_weight,
+        }),
+        "n_original_rows": int(len(train)),
+        "n_extra_copies": int(n_copies),
+        "n_cutout_copies": int(n_cutout),
+        "n_train_rows": int(len(frame)),
+        "class_count_min": int(counts.min()),
+        "class_count_max": int(counts.max()),
+        "class_weight_min": float(min(weight_values)),
+        "class_weight_max": float(max(weight_values)),
+    }
+    return {"frame": frame, "base": base, "class_weight": weights, "info": info}
+
+
+def print_training_data(info: dict[str, Any]) -> None:
+    """One line with the training-data numbers saved in the summaries."""
+    cutout = (
+        f"cutout fraction {info['cutout_fraction']:g} ({info['n_cutout_copies']:,} copies)"
+        if info["n_cutout_copies"] else "cutout: none"
+    )
+    print(
+        f"Training data: {info['n_train_rows']:,} rows ({info['n_original_rows']:,} "
+        f"original + {info['n_extra_copies']:,} augmented copies); per-class count "
+        f"min {info['class_count_min']}, max {info['class_count_max']}; class weights "
+        f"{info['class_weight']} (min {info['class_weight_min']:.4f}, max "
+        f"{info['class_weight_max']:.4f}); {cutout}",
+        flush=True,
+    )
+
+
+def add_training_data_arguments(parser: argparse.ArgumentParser) -> None:
+    """The recipe flags shared by the Hyperband, retrain and variations scripts."""
+    parser.add_argument(
+        "--extra-per-class", type=int, default=0, metavar="N",
+        help="add exactly N augmented copies of every class to the training rows "
+             "(sampled with replacement; default: 0 = off)",
+    )
+    parser.add_argument(
+        "--cutout-fraction", type=float, default=DEFAULT_CUTOUT_FRACTION,
+        help="share of the extra copies that also get cutout (one mean-colour "
+             "rectangle, 10-25%% of the area); used only with --extra-per-class "
+             f"(default: {DEFAULT_CUTOUT_FRACTION})",
+    )
+    parser.add_argument(
+        "--class-weight", choices=CLASS_WEIGHT_MODES, default="none",
+        help="balanced = N_total / (n_classes * n_c) from the training counts after "
+             "oversampling, passed to model.fit (default: none)",
+    )
+
+
 def _add_activation(x: tf.Tensor, activation: str, name: str) -> tf.Tensor:
     if activation == "leaky_relu":
         return tf.keras.layers.LeakyReLU(negative_slope=0.1, name=name)(x)
@@ -391,6 +676,9 @@ def run_hyperband(
     overwrite: bool = False,
     hyperband_iterations: int = 1,
     resume: bool = False,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
+    class_weight: str = "none",
 ) -> dict[str, Any]:
     if max_epochs <= 0:
         raise ValueError("max_epochs must be positive")
@@ -418,6 +706,17 @@ def run_hyperband(
     train, validation, num_classes = _load_splits(split_dir, images_dir)
     train_base = _make_base_dataset(train, images_dir)
     validation_base = _make_base_dataset(validation, images_dir)
+    # Built once; every trial trains on the same rows (the copies are augmented
+    # afresh each epoch). Validation is not part of the recipe.
+    training = build_training_data(
+        train, images_dir, num_classes,
+        extra_per_class=extra_per_class,
+        cutout_fraction=cutout_fraction,
+        class_weight=class_weight,
+        train_base=train_base,
+    )
+    print_training_data(training["info"])
+    print(f"Validation rows: {len(validation):,}", flush=True)
     tf.keras.utils.set_random_seed(SEED)
 
     class ScratchCNNHyperModel(kt.HyperModel):
@@ -427,13 +726,15 @@ def run_hyperband(
         def fit(self, hp: Any, model: tf.keras.Model, *args: Any, **kwargs: Any):
             batch_size = hp.Choice("batch_size", values=[16, 32, 64])
             train_dataset = _make_dataset(
-                train, images_dir, batch_size=batch_size, shuffle=True,
-                base=train_base,
+                training["frame"], images_dir, batch_size=batch_size, shuffle=True,
+                base=training["base"],
             )
             validation_dataset = _make_dataset(
                 validation, images_dir, batch_size=batch_size, shuffle=False,
                 base=validation_base,
             )
+            if training["class_weight"] is not None:
+                kwargs["class_weight"] = training["class_weight"]
             return model.fit(
                 train_dataset,
                 validation_data=validation_dataset,
@@ -494,6 +795,8 @@ def run_hyperband(
         "max_epochs": max_epochs,
         "hyperband_iterations": hyperband_iterations,
         "seed": SEED,
+        "training_data": training["info"],
+        "validation_rows": int(len(validation)),
     }
     summary_path = output_dir / "best_trial_summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -546,9 +849,11 @@ def main() -> None:
         action="store_true",
         help=(
             "continue an interrupted search in --output-dir; use the same "
-            "--max-epochs and --hyperband-iterations as the first run"
+            "--max-epochs, --hyperband-iterations and training-data flags as "
+            "the first run"
         ),
     )
+    add_training_data_arguments(parser)
     args = parser.parse_args()
     result = run_hyperband(
         output_dir=args.output_dir,
@@ -556,7 +861,11 @@ def main() -> None:
         overwrite=args.overwrite,
         hyperband_iterations=args.hyperband_iterations,
         resume=args.resume,
+        extra_per_class=args.extra_per_class,
+        cutout_fraction=args.cutout_fraction,
+        class_weight=args.class_weight,
     )
+    print_training_data(result["summary"]["training_data"])
     print(f"Best trial summary: {result['summary_path']}")
     print(f"Best model: {result['model_path']}")
     print(f"Trial results: {result['trials_path']}")

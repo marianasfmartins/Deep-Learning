@@ -3,8 +3,13 @@
 Four variations feed the same scratch CNN; only the data changes:
     baseline      the images as they are
     blur_noise    light Gaussian blur and Gaussian noise on training images
-    oversampling  augmented copies of minority classes added to training
+    oversampling  augmented copies added to training: up to the class floor
+                  (--min-samples-per-class), or with --extra-per-class N exactly
+                  N copies of every class, a share of them with cutout
     black_white   grayscale images (repeated to 3 channels) in every split
+
+--class-weight balanced applies to every variation, computed from that
+variation's own training counts.
 """
 
 import argparse
@@ -24,14 +29,20 @@ import tensorflow as tf
 
 from cnn_scratch_hyperband import (
     BASE,
+    DEFAULT_CUTOUT_FRACTION,
     IMAGE_SIZE,
     SEED,
     _load_splits,
     _make_base_dataset,
     _make_dataset,
+    add_training_data_arguments,
+    augmented_copies_dataset,
+    build_training_data,
+    oversample_training_rows,
+    print_training_data,
+    training_recipe,
 )
 from cnn_scratch_retrain import load_hyperparameters, train_and_evaluate
-from preprocessing_utils import prepare_minority_training_rows
 
 VARIATIONS = ("baseline", "blur_noise", "oversampling", "black_white")
 RESULT_COLUMNS = (
@@ -52,24 +63,6 @@ def _blur_noise_compose(p: float) -> A.Compose:
         [
             A.GaussianBlur(blur_limit=0, sigma_limit=(0.4, 1.2), p=p),
             A.GaussNoise(std_range=(0.02, 0.08), p=p),
-        ],
-        seed=SEED,
-    )
-
-
-def _minority_copy_compose() -> A.Compose:
-    return A.Compose(
-        [
-            A.HorizontalFlip(p=0.5),
-            A.Affine(
-                scale=(0.9, 1.1),
-                translate_percent=(-0.05, 0.05),
-                rotate=(-15, 15),
-                p=0.5,
-            ),
-            A.RandomBrightnessContrast(
-                brightness_limit=0.15, contrast_limit=0.15, p=0.3
-            ),
         ],
         seed=SEED,
     )
@@ -101,25 +94,23 @@ def _map_images(
 
 
 def minority_rows(
-    train: pd.DataFrame, min_samples_per_class: int = 200
+    train: pd.DataFrame,
+    min_samples_per_class: int = 200,
+    extra_per_class: int = 0,
+    cutout_fraction: float = 0.0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split prepare_minority_training_rows into (originals, copies)."""
-    rows = prepare_minority_training_rows(
-        train,
-        train["label"].to_numpy(),
-        min_samples_per_class=min_samples_per_class,
-        seed=SEED,
-    )
-    originals = rows[~rows["is_augmented"]].reset_index(drop=True)
-    copies = rows[rows["is_augmented"]].reset_index(drop=True)
-    return originals, copies
+    """(originals, copies) of the oversampling variation: floor mode, or exactly
+    ``extra_per_class`` copies per class (with cutout marks) when that is > 0."""
+    if extra_per_class:
+        return oversample_training_rows(
+            train, extra_per_class=extra_per_class, cutout_fraction=cutout_fraction
+        )
+    return oversample_training_rows(train, min_samples_per_class=min_samples_per_class)
 
 
 def minority_copies_dataset(copies: pd.DataFrame, images_dir: Path) -> tf.data.Dataset:
     """Unbatched (uint8 image, label) copies with a fresh augmentation per epoch."""
-    return _apply_albumentations(
-        _make_base_dataset(copies, images_dir), _minority_copy_compose()
-    )
+    return augmented_copies_dataset(copies, images_dir)
 
 
 def build_variation_datasets(
@@ -130,36 +121,44 @@ def build_variation_datasets(
     batch_size: int,
     min_samples_per_class: int = 200,
     blur_noise_p: float = 0.2,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
+    class_weight: str = "none",
+    num_classes: int | None = None,
 ) -> dict[str, Any]:
-    """Build train_ds, val_ds and train_eval_ds for one data variation."""
+    """Build train_ds, val_ds and train_eval_ds for one data variation.
+
+    Also returns ``class_weight`` (for model.fit, or None) and ``training_data``
+    (the summary info). Only the oversampling variation adds copies.
+    """
     if variation not in VARIATIONS:
         raise ValueError(f"unknown variation {variation!r}; choose from {VARIATIONS}")
     images_dir = Path(images_dir)
+    if num_classes is None:
+        num_classes = int(max(train["label"].max(), validation["label"].max())) + 1
     train_base = _make_base_dataset(train, images_dir)
     validation_base = _make_base_dataset(validation, images_dir)
-    train_frame = train
     train_eval_base = train_base
+
+    oversampling = {}
+    if variation == "oversampling":
+        oversampling = {"extra_per_class": extra_per_class, "cutout_fraction": cutout_fraction}
+        if not extra_per_class:
+            oversampling["min_samples_per_class"] = min_samples_per_class
+    training = build_training_data(
+        train, images_dir, num_classes, class_weight=class_weight,
+        train_base=train_base, **oversampling,
+    )
+    train_frame = training["frame"]
 
     if variation == "blur_noise":
         train_input = _apply_albumentations(train_base, _blur_noise_compose(blur_noise_p))
-    elif variation == "oversampling":
-        originals, copies = minority_rows(train, min_samples_per_class)
-        # The originals are the training rows (shuffled); reuse train_base, which
-        # holds the same images in file order, instead of caching them twice.
-        if sorted(originals["filename"]) != sorted(train["filename"]):
-            raise ValueError("oversampling originals differ from the training rows")
-        train_input = train_base.concatenate(
-            minority_copies_dataset(copies, images_dir)
-        )
-        train_frame = pd.concat(
-            [train.assign(is_augmented=False), copies], ignore_index=True
-        )
     elif variation == "black_white":
         train_input = _map_images(train_base, to_grayscale_rgb)
         validation_base = _map_images(validation_base, to_grayscale_rgb)
         train_eval_base = train_input
     else:
-        train_input = train_base
+        train_input = training["base"]
 
     return {
         "train_ds": _make_dataset(
@@ -172,6 +171,8 @@ def build_variation_datasets(
             train, images_dir, batch_size, shuffle=False, base=train_eval_base
         ),
         "n_train_rows": len(train_frame),
+        "class_weight": training["class_weight"],
+        "training_data": training["info"],
     }
 
 
@@ -197,8 +198,13 @@ def save_variation_examples(
     images_dir: Path,
     path: Path,
     min_samples_per_class: int = 200,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
 ) -> None:
-    """Save one row of 8 training images per variation as the model sees them."""
+    """Save one row of 8 training images per variation as the model sees them.
+
+    For oversampling with cutout copies, the row shows 4 plain and 4 cutout copies.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -212,9 +218,16 @@ def save_variation_examples(
         title = variation
         dataset = None
         if variation == "oversampling":
-            _, copies = minority_rows(train, min_samples_per_class)
+            _, copies = minority_rows(
+                train, min_samples_per_class, extra_per_class, cutout_fraction
+            )
+            shown = copies.head(8)
+            if copies["cutout"].any():
+                shown = pd.concat([
+                    copies[~copies["cutout"]].head(4), copies[copies["cutout"]].head(4)
+                ])
             if len(copies):
-                dataset = minority_copies_dataset(copies.head(8), images_dir).batch(8)
+                dataset = minority_copies_dataset(shown, images_dir).batch(8)
                 title = "oversampling\n(copies)"
         if dataset is None:
             # Same 8 rows and the same shuffle for every variation.
@@ -252,6 +265,9 @@ def run_variations(
     split_dir: Path = BASE / "splits",
     images_dir: Path = BASE / "preprocessed_data" / "images",
     min_samples_per_class: int = 200,
+    extra_per_class: int = 0,
+    cutout_fraction: float = DEFAULT_CUTOUT_FRACTION,
+    class_weight: str = "none",
 ) -> pd.DataFrame:
     """Train the same configuration on each data variation and tabulate the scores."""
     summary_path = Path(summary_path)
@@ -298,6 +314,13 @@ def run_variations(
                 f"WARNING: baseline_from used epochs/patience/reduce_lr {recipe}, "
                 f"the variations use {(epochs, patience, reduce_lr)}"
             )
+        baseline_data = training_recipe(baseline_summary.get("training_data"))
+        expected_data = training_recipe({"class_weight": class_weight})
+        if baseline_data != expected_data:
+            print(
+                f"WARNING: baseline_from used training-data recipe {baseline_data}, "
+                f"the baseline variation would use {expected_data}"
+            )
         rows.append(_result_row("baseline", len(train), baseline_summary))
         to_train = [name for name in to_train if name != "baseline"]
 
@@ -306,7 +329,8 @@ def run_variations(
         name == "baseline" and baseline_from is not None)]
     examples_path = output_dir / "variation_examples.png"
     save_variation_examples(
-        shown, train, validation, images_dir, examples_path, min_samples_per_class
+        shown, train, validation, images_dir, examples_path, min_samples_per_class,
+        extra_per_class, cutout_fraction,
     )
     print(f"Example images: {examples_path}")
 
@@ -328,6 +352,10 @@ def run_variations(
         datasets = build_variation_datasets(
             variation, train, validation, images_dir, batch_size,
             min_samples_per_class=min_samples_per_class,
+            extra_per_class=extra_per_class,
+            cutout_fraction=cutout_fraction,
+            class_weight=class_weight,
+            num_classes=num_classes,
         )
         finished = folder / "retrain_summary.json"
         if skip_finished and finished.is_file():
@@ -335,13 +363,20 @@ def run_variations(
             summary = json.loads(finished.read_text(encoding="utf-8"))
             if summary["hyperparameters"] != hyperparameters:
                 raise ValueError(f"{finished} was trained with different hyperparameters")
+            if summary.get("training_data") is not None and training_recipe(
+                summary["training_data"]
+            ) != training_recipe(datasets["training_data"]):
+                raise ValueError(f"{finished} was trained with a different training-data recipe")
         else:
             print(f"=== Training variation {variation} ({datasets['n_train_rows']} rows)")
+            print_training_data(datasets["training_data"])
             summary = train_and_evaluate(
                 hyperparameters, datasets["train_ds"], datasets["val_ds"],
                 datasets["train_eval_ds"], num_classes, folder,
                 epochs=epochs, patience=patience, reduce_lr=reduce_lr,
                 source_summary=str(summary_path),
+                class_weight=datasets["class_weight"],
+                training_data=datasets["training_data"],
             )
         rows.append(_result_row(variation, datasets["n_train_rows"], summary))
         table = write_table()
@@ -363,7 +398,10 @@ def main() -> None:
     parser.add_argument("--patience", type=int, help="default: from the summary, else 8")
     parser.add_argument("--no-lr-schedule", action="store_true",
                         help="disable ReduceLROnPlateau")
-    parser.add_argument("--min-samples-per-class", type=int, default=200)
+    parser.add_argument("--min-samples-per-class", type=int, default=200,
+                        help="class floor of the oversampling variation (default: 200; "
+                             "not used with --extra-per-class)")
+    add_training_data_arguments(parser)
     args = parser.parse_args()
     table = run_variations(
         summary_path=args.summary,
@@ -375,6 +413,9 @@ def main() -> None:
         baseline_from=args.baseline_from,
         skip_finished=args.skip_finished,
         min_samples_per_class=args.min_samples_per_class,
+        extra_per_class=args.extra_per_class,
+        cutout_fraction=args.cutout_fraction,
+        class_weight=args.class_weight,
     )
     print(f"Results: {Path(args.output_dir) / 'variation_results.csv'} ({len(table)} rows)")
 

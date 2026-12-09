@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+from sklearn.metrics import f1_score, recall_score
 
 from preprocessing_utils import prepare_minority_training_rows
 
@@ -263,13 +263,6 @@ def _metric_values(
     num_classes: int,
 ) -> dict[str, float]:
     return {
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "precision": float(
-            precision_score(y_true, y_pred, average="weighted", zero_division=0)
-        ),
-        "recall": float(
-            recall_score(y_true, y_pred, average="weighted", zero_division=0)
-        ),
         "f1_score": float(
             f1_score(y_true, y_pred, average="weighted", zero_division=0)
         ),
@@ -282,16 +275,85 @@ def _metric_values(
                 zero_division=0,
             )
         ),
-        "macro_recall": float(
-            recall_score(
-                y_true,
-                y_pred,
-                labels=np.arange(num_classes),
-                average="macro",
-                zero_division=0,
-            )
-        ),
     }
+
+
+def _make_f1_metrics(tf: Any, num_classes: int) -> list[Any]:
+    """Create sparse-label weighted and macro F1 metrics for Keras."""
+    if num_classes <= 0:
+        raise ValueError("num_classes must be positive")
+
+    class ConfusionMatrixF1(tf.keras.metrics.Metric):
+        def __init__(
+            self,
+            num_classes: int,
+            average: str,
+            name: str,
+            **kwargs: Any,
+        ) -> None:
+            if average not in {"weighted", "macro"}:
+                raise ValueError("average must be 'weighted' or 'macro'")
+            super().__init__(name=name, **kwargs)
+            self.average = average
+            self.num_classes = int(num_classes)
+            self.confusion = self.add_weight(
+                name="confusion_matrix",
+                shape=(self.num_classes, self.num_classes),
+                initializer="zeros",
+            )
+
+        def update_state(
+            self,
+            y_true: Any,
+            y_pred: Any,
+            sample_weight: Any | None = None,
+        ) -> None:
+            labels = tf.reshape(tf.cast(y_true, tf.int32), [-1])
+            predictions = tf.argmax(y_pred, axis=-1, output_type=tf.int32)
+            weights = None
+            if sample_weight is not None:
+                weights = tf.cast(tf.reshape(sample_weight, [-1]), self.dtype)
+            batch_confusion = tf.math.confusion_matrix(
+                labels,
+                predictions,
+                num_classes=self.num_classes,
+                weights=weights,
+                dtype=self.dtype,
+            )
+            self.confusion.assign_add(batch_confusion)
+
+        def result(self) -> Any:
+            true_positives = tf.linalg.diag_part(self.confusion)
+            actual = tf.reduce_sum(self.confusion, axis=1)
+            predicted = tf.reduce_sum(self.confusion, axis=0)
+            class_f1 = tf.math.divide_no_nan(
+                2.0 * true_positives, actual + predicted
+            )
+            if self.average == "macro":
+                return tf.reduce_mean(class_f1)
+            return tf.math.divide_no_nan(
+                tf.reduce_sum(class_f1 * actual),
+                tf.reduce_sum(actual),
+            )
+
+        def reset_state(self) -> None:
+            self.confusion.assign(tf.zeros_like(self.confusion))
+
+        def get_config(self) -> dict[str, Any]:
+            config = super().get_config()
+            config.update(
+                {"num_classes": self.num_classes, "average": self.average}
+            )
+            return config
+
+    return [
+        ConfusionMatrixF1(
+            num_classes, average="weighted", name="f1_score"
+        ),
+        ConfusionMatrixF1(
+            num_classes, average="macro", name="macro_f1_score"
+        ),
+    ]
 
 
 def compare_pretrained_cnns(
@@ -438,7 +500,7 @@ def compare_pretrained_cnns(
         model.compile(
             optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
             loss=tf.keras.losses.SparseCategoricalCrossentropy(),
-            metrics=[tf.keras.metrics.SparseCategoricalAccuracy(name="accuracy")],
+            metrics=_make_f1_metrics(tf, num_classes),
         )
         model.fit(
             train_dataset,
@@ -446,7 +508,8 @@ def compare_pretrained_cnns(
             epochs=epochs,
             callbacks=[
                 tf.keras.callbacks.EarlyStopping(
-                    monitor="val_loss",
+                    monitor="val_macro_f1_score",
+                    mode="max",
                     patience=2,
                     restore_best_weights=True,
                 )

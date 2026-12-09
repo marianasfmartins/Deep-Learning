@@ -9,7 +9,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
-from sklearn.neighbors import NearestNeighbors
 from torch.utils.data import Dataset
 
 from preprocessing_utils import (  # shared with the preprocessing pipeline
@@ -452,6 +451,8 @@ def compute_label_noise_scores(embeddings, dataframe, k=15):
         raise ValueError(f"need more than {k} samples and a positive neighbor count")
     if len(dataframe) != len(embeddings):
         raise ValueError("dataframe rows and embeddings must have equal lengths")
+
+    from sklearn.neighbors import NearestNeighbors
 
     nn_model = NearestNeighbors(
         n_neighbors=k + 1,

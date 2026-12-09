@@ -9,8 +9,6 @@ import cv2
 import numpy as np
 import pandas as pd
 from PIL import Image
-from skimage.restoration import richardson_lucy
-from sklearn.model_selection import StratifiedShuffleSplit
 
 
 BASE = Path(__file__).resolve().parent
@@ -369,6 +367,8 @@ def stratified_split(labels, seed=SEED):
     """Resolve class IDs to integers and split the cleaned data 70/15/15."""
     if labels.empty:
         raise ValueError("cannot split an empty dataset")
+    from sklearn.model_selection import StratifiedShuffleSplit
+
     class_ids = sorted(labels["class_id"].unique())
     if len(class_ids) != 200:
         raise ValueError(f"expected 200 classes after duplicate resolution, found {len(class_ids)}")
@@ -553,6 +553,8 @@ def deblur_image(rgb, psf_sigma, iterations):
     The image is padded by reflection first, so the deconvolution does not
     create ringing at the borders, and cropped back afterwards.
     """
+    from skimage.restoration import richardson_lucy
+
     psf = gaussian_psf(psf_sigma)
     pad = psf.shape[0]
     padded = np.pad(rgb.astype(np.float64) / 255.0, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")

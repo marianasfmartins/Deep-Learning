@@ -74,6 +74,60 @@ class MacroF1Score(tf.keras.metrics.Metric):
         return config
 
 
+@tf.keras.utils.register_keras_serializable(package="TinyImageNet")
+class WeightedF1Score(tf.keras.metrics.Metric):
+    """Accumulate a confusion matrix and report support-weighted F1."""
+
+    def __init__(self, num_classes: int, name: str = "f1_score", **kwargs: Any):
+        super().__init__(name=name, **kwargs)
+        self.num_classes = int(num_classes)
+        self.confusion = self.add_weight(
+            name="confusion_matrix",
+            shape=(self.num_classes, self.num_classes),
+            initializer="zeros",
+        )
+
+    def update_state(
+        self,
+        y_true: tf.Tensor,
+        y_pred: tf.Tensor,
+        sample_weight: tf.Tensor | None = None,
+    ) -> None:
+        labels = tf.reshape(tf.cast(y_true, tf.int32), [-1])
+        predictions = tf.argmax(y_pred, axis=-1, output_type=tf.int32)
+        weights = None
+        if sample_weight is not None:
+            weights = tf.cast(tf.reshape(sample_weight, [-1]), self.dtype)
+        batch_confusion = tf.math.confusion_matrix(
+            labels,
+            predictions,
+            num_classes=self.num_classes,
+            weights=weights,
+            dtype=self.dtype,
+        )
+        self.confusion.assign_add(batch_confusion)
+
+    def result(self) -> tf.Tensor:
+        true_positives = tf.linalg.diag_part(self.confusion)
+        actual = tf.reduce_sum(self.confusion, axis=1)
+        predicted = tf.reduce_sum(self.confusion, axis=0)
+        class_f1 = tf.math.divide_no_nan(
+            2.0 * true_positives, actual + predicted
+        )
+        return tf.math.divide_no_nan(
+            tf.reduce_sum(class_f1 * actual),
+            tf.reduce_sum(actual),
+        )
+
+    def reset_state(self) -> None:
+        self.confusion.assign(tf.zeros_like(self.confusion))
+
+    def get_config(self) -> dict[str, Any]:
+        config = super().get_config()
+        config.update({"num_classes": self.num_classes})
+        return config
+
+
 def _require_keras_tuner() -> Any:
     try:
         import keras_tuner as kt
@@ -287,8 +341,8 @@ def _build_model(hp: Any, num_classes: int) -> tf.keras.Model:
         optimizer=optimizer,
         loss=tf.keras.losses.SparseCategoricalCrossentropy(),
         metrics=[
-            tf.keras.metrics.SparseCategoricalAccuracy(name="accuracy"),
-            MacroF1Score(num_classes=num_classes),
+            WeightedF1Score(num_classes=num_classes),
+            MacroF1Score(num_classes=num_classes, name="macro_f1_score"),
         ],
     )
     return model
@@ -341,7 +395,7 @@ def run_hyperband(
 
     tuner = kt.Hyperband(
         hypermodel=ScratchCNNHyperModel(),
-        objective=kt.Objective("val_macro_f1", direction="max"),
+        objective=kt.Objective("val_macro_f1_score", direction="max"),
         max_epochs=max_epochs,
         factor=3,
         hyperband_iterations=1,
@@ -351,7 +405,7 @@ def run_hyperband(
     )
     callbacks = [
         tf.keras.callbacks.EarlyStopping(
-            monitor="val_macro_f1",
+            monitor="val_macro_f1_score",
             mode="max",
             patience=3,
             restore_best_weights=True,
@@ -379,7 +433,7 @@ def run_hyperband(
         validation_dataset, verbose=0, return_dict=True
     )
     summary = {
-        "objective": "val_macro_f1",
+        "objective": "val_macro_f1_score",
         "best_trial_id": best_trial.trial_id,
         "best_trial_score": float(best_trial.score),
         "best_hyperparameters": best_trial.hyperparameters.values,

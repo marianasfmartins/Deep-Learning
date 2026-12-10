@@ -1,5 +1,6 @@
 """CPU tests for the searched-CNN ablation flags of cnn_scratch_resnet.py
-(--arch, --head, --aug, --recipe, --cnn-summary) and for compare_runs.py.
+(--arch, --head, --aug, --recipe, --cnn-summary, --plain-only) and for
+compare_runs.py.
 
 Subsets of train/val go to temp folders WITHOUT test.csv; splits/ and
 preprocessed_data/ are only read.
@@ -338,6 +339,77 @@ def test_resume_old_recipe() -> None:
     shutil.rmtree(out.parent)
 
 
+def test_plain_only() -> None:
+    """--plain-only: no flipped predictions, no tau search, only the plain rows."""
+    root = Path(tempfile.mkdtemp(prefix="steps_plain_"))
+    flags = STEPS["step2"] + ["--warmup-epochs", "1"]
+    default, rerun, fresh = root / "default", root / "rerun", root / "fresh"
+    result = subprocess.run(_cli(default, *flags), cwd=BASE, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-3000:]
+    full = json.loads((default / "summary.json").read_text())
+    assert "plain_only" not in full and full["posthoc"] is not None
+    assert set(full["validation"]) == {"plain", "tta", "adjusted", "tta_adjusted"}
+
+    # Evaluate the same best model again with plain_only; anything TTA/tau raises.
+    shutil.copytree(default, rerun)
+    (rerun / "summary.json").unlink()   # -> "training already finished": evaluation only
+    def forbidden(*args, **kwargs):
+        raise AssertionError("TTA / logit adjustment must not run with plain_only")
+    real_eval = R.make_eval_dataset
+    def eval_no_flip(*args, flip=False, **kwargs):
+        assert not flip, "flipped predictions must not be made with plain_only"
+        return real_eval(*args, flip=flip, **kwargs)
+    patched = {"posthoc_evaluation": forbidden, "tta_scores": forbidden,
+               "choose_tau": forbidden, "adjust_logits": forbidden,
+               "make_eval_dataset": eval_no_flip}
+    saved = {name: getattr(R, name) for name in patched}
+    try:
+        for name, function in patched.items():
+            setattr(R, name, function)
+        summary = R.train_resnet(
+            rerun, split_dir=_subset(), images_dir=IMAGES_DIR, epochs=2, warmup_epochs=1,
+            mixed_precision=False, verbose=0, arch="searched_cnn", head="gap",
+            aug="none", recipe="new", plain_only=True,
+        )
+    finally:
+        for name, function in saved.items():
+            setattr(R, name, function)
+    assert summary["plain_only"] is True and summary["posthoc"] is None
+    assert list(summary["validation"]) == ["plain"]
+    plain = summary["validation"]["plain"]
+    assert {"macro_f1", "accuracy", "top5_accuracy"} <= set(plain)
+    assert "tta" not in plain and "tau" not in plain
+    assert plain == {k: full["validation"]["plain"][k] for k in plain}  # same model
+    assert summary["train_clean"] == full["train_clean"] and summary["gap"] == full["gap"]
+    assert json.loads((rerun / "summary.json").read_text())["validation"].keys() == {"plain"}
+    per_class = pd.read_csv(rerun / "per_class_val_f1.csv")
+    assert not [c for c in per_class.columns if c.startswith("f1_")], per_class.columns
+
+    # The CLI flag on a fresh run: report shows only the plain line.
+    result = subprocess.run(_cli(fresh, *flags, "--plain-only"), cwd=BASE,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-3000:]
+    assert "Validation (plain only" in result.stdout and "Gap (clean train" in result.stdout
+    assert "tta_adjusted" not in result.stdout and "<- chosen" not in result.stdout
+    fresh_summary = json.loads((fresh / "summary.json").read_text())
+    assert fresh_summary["plain_only"] is True and list(fresh_summary["validation"]) == ["plain"]
+    assert "plain_only" not in json.loads((fresh / "run_config.json").read_text())
+
+    # compare_runs: "-" in the TTA+adj column for plain-only runs.
+    result = subprocess.run(
+        [sys.executable, str(BASE / "compare_runs.py"), str(default), str(fresh)],
+        cwd=BASE, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    print(result.stdout)
+    table = pd.read_csv(root / "comparison.csv")
+    assert not pd.isna(table.loc[0, "val_f1_tta_adjusted"])
+    assert pd.isna(table.loc[1, "val_f1_tta_adjusted"])
+    row = [l for l in result.stdout.splitlines() if l.lstrip().startswith("fresh")][0]
+    assert row.split()[-2] == "-", row   # TTA+adj column, before s/epoch
+    shutil.rmtree(root)
+
+
 TESTS = [
     ("test_searched_cnn_params", test_searched_cnn_params),
     ("test_l2_by_recipe", test_l2_by_recipe),
@@ -348,6 +420,7 @@ TESTS = [
     ("test_reduce_lr_replay", test_reduce_lr_replay),
     ("test_step_runs", test_step_runs),
     ("test_resume_old_recipe", test_resume_old_recipe),
+    ("test_plain_only", test_plain_only),
 ]
 
 

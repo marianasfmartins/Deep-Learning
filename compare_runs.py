@@ -49,7 +49,8 @@ def summary_row(run_dir: Path) -> dict:
         "gap": summary.get("gap", train_f1 - plain["macro_f1"]),
         "val_acc": plain["accuracy"],
         "val_top5": plain["top5_accuracy"],
-        "val_f1_tta_adjusted": summary["validation"]["tta_adjusted"]["macro_f1"],
+        # absent for --plain-only runs (no TTA / logit adjustment) -> shown as "-"
+        "val_f1_tta_adjusted": summary["validation"].get("tta_adjusted", {}).get("macro_f1"),
         "seconds_per_epoch": summary["training"]["seconds_per_epoch_mean"],
     }
 
@@ -76,6 +77,7 @@ def main() -> None:
     with pd.option_context("display.width", 200, "display.max_columns", None):
         print(shown.to_string(
             index=False,
+            na_rep="-",   # e.g. TTA+adj of a --plain-only run
             formatters={
                 "params": "{:,}".format,
                 "s/epoch": lambda v: "-" if pd.isna(v) else f"{v:.1f}",

@@ -808,11 +808,16 @@ def train_resnet(
     aug: str = "full",
     recipe: str = "new",
     cnn_summary: Path | None = None,
+    plain_only: bool = False,
 ) -> dict[str, Any]:
     """Train one configuration. ``None`` settings take the recipe's default:
     new = batch 128, lr 0.1, label smoothing 0.1, weight decay 5e-4, 5 warmup
     epochs; old = the searched CNN's own batch size, learning rate and label
-    smoothing (no weight decay, no warmup: the model's L2 regularizes)."""
+    smoothing (no weight decay, no warmup: the model's L2 regularizes).
+
+    ``plain_only`` skips TTA and logit adjustment (no flipped predictions, no
+    tau search): only the plain validation scores, clean train F1 and gap. It
+    only changes the evaluation, so it is not part of run_config.json."""
     start = time.time()
     output_dir = Path(output_dir)
     for name, value, choices in (("arch", arch, ARCHS), ("aug", aug, AUGS),
@@ -996,25 +1001,32 @@ def train_resnet(
     val_labels = validation["label"].to_numpy()
     train_labels = train["label"].to_numpy()
     val_logits = _predict_logits(best, val_ds)
-    val_flip_logits = _predict_logits(
-        best, make_eval_dataset(val_base, batch_size, num_classes, flip=True)
-    )
+    if not plain_only:
+        val_flip_logits = _predict_logits(
+            best, make_eval_dataset(val_base, batch_size, num_classes, flip=True)
+        )
     train_logits = _predict_logits(best, make_eval_dataset(train_base, batch_size, num_classes))
     clean_train = score_report(train_logits, train_labels, num_classes)
-    posthoc = posthoc_evaluation(
-        val_logits, val_flip_logits, val_labels, train_labels, num_classes
-    )
-    predictions = posthoc.pop("predictions")
-    combos = posthoc["combinations"]
+    if plain_only:
+        posthoc = None
+        predictions = {"plain": val_logits.argmax(axis=1)}
+        combos = {"plain": score_report(val_logits, val_labels, num_classes)}
+    else:
+        posthoc = posthoc_evaluation(
+            val_logits, val_flip_logits, val_labels, train_labels, num_classes
+        )
+        predictions = posthoc.pop("predictions")
+        combos = posthoc["combinations"]
     best_history_f1 = float(history["val_macro_f1"].max())
     checkpoint_check = abs(combos["plain"]["macro_f1"] - best_history_f1) <= 5e-3
 
     classes = pd.read_csv(Path(split_dir) / "classes.csv")
     per_class = per_class_scores(val_labels, predictions["plain"], num_classes)
-    chosen_name = posthoc["chosen"]["setting"]
-    per_class[f"f1_{chosen_name}"] = per_class_scores(
-        val_labels, predictions[chosen_name], num_classes
-    )["f1"]
+    if not plain_only:
+        chosen_name = posthoc["chosen"]["setting"]
+        per_class[f"f1_{chosen_name}"] = per_class_scores(
+            val_labels, predictions[chosen_name], num_classes
+        )["f1"]
     per_class = classes[["label", "class_id", "description"]].merge(per_class, on="label")
     per_class.to_csv(output_dir / "per_class_val_f1.csv", index=False)
     _plot_learning_curves(history, best_epoch, output_dir / "learning_curves.png")
@@ -1067,6 +1079,8 @@ def train_resnet(
                      "numpy": np.__version__},
         "gpus": [d.name for d in tf.config.list_physical_devices("GPU")],
     }
+    if plain_only:   # key added only here, so default summaries are unchanged
+        summary["plain_only"] = True
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if not checkpoint_check:
         print(
@@ -1082,6 +1096,12 @@ def print_report(summary: dict[str, Any]) -> None:
     print(f"\nBest epoch {summary['training']['best_epoch']} of {summary['training']['epochs_run']}")
     print(f"Clean train (best model): macro F1 {clean['macro_f1']:.4f}, accuracy {clean['accuracy']:.4f}")
     print(f"Gap (clean train macro F1 - plain val macro F1): {summary['gap']:.4f}")
+    if summary.get("plain_only"):
+        plain = summary["validation"]["plain"]
+        print(f"Validation (plain only; TTA and logit adjustment skipped): macro F1 "
+              f"{plain['macro_f1']:.4f}, accuracy {plain['accuracy']:.4f}, "
+              f"top-5 {plain['top5_accuracy']:.4f}")
+        return
     print("Validation (tau and TTA CHOSEN ON VALIDATION -> chosen row is optimistic):")
     print(f"  {'setting':<13} {'tta':>5} {'tau':>5} {'macro_f1':>9} {'acc':>7} {'top5':>7}")
     for name, row in summary["validation"].items():
@@ -1130,6 +1150,9 @@ def main() -> None:
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--mixed-precision", action=argparse.BooleanOptionalAction, default=True,
                         help="mixed_float16 (default on; use --no-mixed-precision on CPU)")
+    parser.add_argument("--plain-only", action="store_true",
+                        help="skip TTA and logit adjustment: report only plain validation "
+                             "macro F1 / accuracy / top-5, clean train macro F1 and the gap")
     args = parser.parse_args()
     os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
     train_resnet(
@@ -1140,7 +1163,7 @@ def main() -> None:
         label_smoothing=args.label_smoothing, width_mult=args.width_mult,
         dropout=args.dropout, mixed_precision=args.mixed_precision,
         arch=args.arch, head=args.head, aug=args.aug, recipe=args.recipe,
-        cnn_summary=args.cnn_summary,
+        cnn_summary=args.cnn_summary, plain_only=args.plain_only,
     )
 
 

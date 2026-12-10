@@ -9,3 +9,12 @@ splits/
 embeddings_resnet18.npz
 # RGB copies of the raw images: recreated by notebook section 2.1 (162 MB)
 preprocessed_data/rgb/
+# Caches written by the notebook (Section 3): CNN features and trained weights
+outputs/features_*.npz
+outputs/models/
+outputs/hyperband/
+outputs/tuner/
+# Raw data as one archive (173 MB, over the GitHub limit): the images are in data/
+data.zip
+# Course notebooks (Classes 15-17), kept locally as reference only
+Class_*_Solved_*.ipynb

@@ -166,6 +166,33 @@ def test_validation_never_augmented() -> None:
     shutil.rmtree(subset)
 
 
+def test_mixing_under_mixed_precision() -> None:
+    """With a global mixed_float16 policy (GPU runs), MixUp/CutMix used to get
+    float16 inputs and crash ("Input 'y' of 'Mul' Op has type float16 ...")."""
+    subset = make_subset(1, 1)
+    train, _, num_classes = _load_splits(subset, IMAGES_DIR)
+    train_base = _make_base_dataset(train, IMAGES_DIR)
+    previous = keras.mixed_precision.global_policy().name
+    keras.mixed_precision.set_global_policy("mixed_float16")
+    try:
+        # "both" is the reported case; mixup/cutmix alone cover each layer for sure.
+        for mix in ("both", "mixup", "cutmix"):
+            dataset = R.make_train_dataset(
+                train_base, len(train), 64, num_classes, 0.5, mix, mix_prob=1.0
+            )
+            x, y = next(iter(dataset))
+            assert x.dtype == tf.float32 and y.dtype == tf.float32, (mix, x.dtype, y.dtype)
+            assert x.shape == (64, R.IMAGE_SIZE, R.IMAGE_SIZE, 3) and y.shape == (64, num_classes)
+            sums = y.numpy().sum(axis=1)
+            assert np.allclose(sums, 1.0, atol=1e-5), (mix, sums.min(), sums.max())
+            assert (y.numpy().max(axis=1) < 0.999).any(), f"{mix}: no label was mixed"
+            print(f"  {mix}: images {x.dtype.name}, labels {y.dtype.name}, "
+                  f"row sums {sums.min():.6f}..{sums.max():.6f}")
+    finally:
+        keras.mixed_precision.set_global_policy(previous)
+    shutil.rmtree(subset)
+
+
 # ---- (d) unit tests for TTA and logit adjustment ----------------------------
 
 def test_tta() -> None:
@@ -354,6 +381,7 @@ TESTS = [
     ("test_randaugment_per_image", test_randaugment_per_image),
     ("test_fast_equalization_matches_keras", test_fast_equalization_matches_keras),
     ("test_validation_never_augmented", test_validation_never_augmented),
+    ("test_mixing_under_mixed_precision", test_mixing_under_mixed_precision),
     ("test_tta", test_tta),
     ("test_logit_adjustment", test_logit_adjustment),
     ("test_smoke_run", test_smoke_run),

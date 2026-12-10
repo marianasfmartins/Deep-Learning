@@ -209,13 +209,17 @@ def make_mixer(mode: str, prob: float):
         raise ValueError(f"mix must be one of {MIX_MODES}, got {mode!r}")
     if mode == "none" or prob <= 0:
         return None
-    mixup = keras.layers.MixUp(alpha=MIXUP_ALPHA, seed=SEED)
-    cutmix = keras.layers.CutMix(seed=SEED + 1)
+    # dtype="float32": otherwise a global mixed_float16 policy makes these
+    # layers cast their inputs to float16 and MixUp crashes (float16 * float32).
+    # Mixing runs on float32 images and one-hot labels; the model casts later.
+    mixup = keras.layers.MixUp(alpha=MIXUP_ALPHA, seed=SEED, dtype="float32")
+    cutmix = keras.layers.CutMix(seed=SEED + 1, dtype="float32")
 
     def run(layer):
         def apply(images, labels):
-            out = layer({"images": images, "labels": labels}, training=True)
-            return out["images"], tf.cast(out["labels"], tf.float32)
+            out = layer({"images": tf.cast(images, tf.float32),
+                         "labels": tf.cast(labels, tf.float32)}, training=True)
+            return tf.cast(out["images"], tf.float32), tf.cast(out["labels"], tf.float32)
         return apply
 
     def mix(images: tf.Tensor, labels: tf.Tensor):

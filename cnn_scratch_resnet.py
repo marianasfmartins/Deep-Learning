@@ -31,6 +31,10 @@ the softmax moves into the loss). ``--recipe old`` is the original training
 ReduceLROnPlateau); ``--recipe new`` is the SGD + cosine recipe, and then the
 model's L2 kernel regularizer is removed so weight decay is not applied twice.
 
+``--arch densenet`` is a small DenseNet-BC built from scratch (He-normal init,
+no pretrained weights): ``--dense-blocks 6,12,16 --growth 24`` by default, same
+recipe, augmentation, mixing, evaluation and resume as the ResNet path.
+
 Only train.csv and val.csv are read (via ``_load_splits``); the test split is
 never loaded. Validation images are never augmented or mixed. After training,
 flip TTA and the logit-adjustment strength tau are CHOSEN ON VALIDATION, so the
@@ -72,7 +76,10 @@ BN_MOMENTUM = 0.9     # PyTorch-style running statistics (Keras default is 0.99)
 BN_EPSILON = 1e-5
 BEST_MODEL = "best_model.keras"
 BACKUP_DIR = "backup"
-ARCHS = ("resnet18", "searched_cnn")
+ARCHS = ("resnet18", "searched_cnn", "densenet")
+DENSENET_BLOCKS = (6, 12, 16)   # dense layers per block (--dense-blocks)
+DENSENET_GROWTH = 24            # channels each dense layer adds (--growth)
+DENSENET_COMPRESSION = 0.5      # transitions keep this share of the channels
 HEADS = ("flatten_dense", "gap")
 AUGS = ("none", "flip", "full")
 RECIPES = ("new", "old")
@@ -105,12 +112,13 @@ RESUME_KEYS = (
     "epochs", "batch_size", "lr", "warmup_epochs", "weight_decay", "randaug",
     "mix", "mix_prob", "label_smoothing", "width_mult", "dropout",
     "mixed_precision", "split_dir", "images_dir",
-    "arch", "head", "aug", "recipe", "cnn_hyperparameters",
+    "arch", "head", "aug", "recipe", "cnn_hyperparameters", "dense_blocks", "growth",
 )
 # Value of keys added later, for run_config.json files written before they existed.
+# dense_blocks/growth are written only by --arch densenet runs.
 RESUME_DEFAULTS = {
     "arch": "resnet18", "head": None, "aug": "full", "recipe": "new",
-    "cnn_hyperparameters": None,
+    "cnn_hyperparameters": None, "dense_blocks": None, "growth": None,
 }
 
 
@@ -377,6 +385,91 @@ def feature_map_sizes(model: keras.Model) -> dict[str, int]:
         f"stage{s}_block{BLOCKS_PER_STAGE}_out" for s in range(1, len(STAGE_WIDTHS) + 1)
     ]
     return {name: int(model.get_layer(name).output.shape[1]) for name in names}
+
+
+def _bn_relu_conv(x, filters: int, kernel: int, name: str):
+    """Pre-activation unit of DenseNet: BN -> ReLU -> conv (no bias, He-normal)."""
+    x = keras.layers.BatchNormalization(
+        momentum=BN_MOMENTUM, epsilon=BN_EPSILON, name=f"{name}_bn"
+    )(x)
+    x = keras.layers.ReLU(name=f"{name}_relu")(x)
+    return keras.layers.Conv2D(
+        filters, kernel, padding="same", use_bias=False,
+        kernel_initializer="he_normal", name=f"{name}_conv",
+    )(x)
+
+
+def build_densenet(
+    num_classes: int,
+    blocks: tuple[int, ...] = DENSENET_BLOCKS,
+    growth: int = DENSENET_GROWTH,
+    dropout: float = 0.0,
+    mean: np.ndarray | None = None,
+    variance: np.ndarray | None = None,
+) -> keras.Model:
+    """DenseNet-BC for 64x64 inputs; takes float images in [0, 255], returns logits.
+
+    Stem: conv3x3(2*growth) + BN + ReLU, maxpool 3x3/2 (64 -> 32). Each dense
+    layer: BN-ReLU-conv1x1(4*growth), BN-ReLU-conv3x3(growth), concatenated to
+    its input. A transition (BN-ReLU-conv1x1 to half the channels, avgpool 2x2)
+    follows every block but the last (32 -> 16 -> 8). Then BN-ReLU, global
+    average pooling and a float32 Dense of logits. Input normalisation as in
+    build_resnet18 (training-set channel mean/variance).
+    """
+    mean = np.full(3, 127.5) if mean is None else np.asarray(mean)
+    variance = np.full(3, 127.5 ** 2) if variance is None else np.asarray(variance)
+
+    inputs = keras.Input((IMAGE_SIZE, IMAGE_SIZE, 3), name="image")
+    x = keras.layers.Normalization(
+        mean=mean.tolist(), variance=variance.tolist(), name="normalise"
+    )(inputs)
+    x = _conv_bn(x, 2 * growth, 3, 1, "stem", relu=True)
+    x = keras.layers.MaxPooling2D(3, strides=2, padding="same", name="stem_pool")(x)
+    for b, n_layers in enumerate(blocks, start=1):
+        for layer in range(1, n_layers + 1):
+            name = f"dense{b}_layer{layer}"
+            y = _bn_relu_conv(x, 4 * growth, 1, f"{name}_a")
+            y = _bn_relu_conv(y, growth, 3, f"{name}_b")
+            x = keras.layers.Concatenate(name=f"{name}_concat")([x, y])
+        if b < len(blocks):
+            channels = int(x.shape[-1] * DENSENET_COMPRESSION)
+            x = _bn_relu_conv(x, channels, 1, f"transition{b}")
+            x = keras.layers.AveragePooling2D(2, name=f"transition{b}_pool")(x)
+    x = keras.layers.BatchNormalization(
+        momentum=BN_MOMENTUM, epsilon=BN_EPSILON, name="final_bn"
+    )(x)
+    x = keras.layers.ReLU(name="final_relu")(x)
+    x = keras.layers.GlobalAveragePooling2D(name="gap")(x)
+    if dropout > 0:
+        x = keras.layers.Dropout(dropout, name="dropout")(x)
+    outputs = keras.layers.Dense(
+        num_classes, kernel_initializer="he_normal", dtype="float32", name="logits"
+    )(x)
+    return keras.Model(inputs, outputs, name="densenet_bc_scratch")
+
+
+def densenet_feature_maps(model: keras.Model, blocks: tuple[int, ...]) -> dict[str, list[int]]:
+    """[spatial size, channels] after the stem pool, each block and each transition."""
+    names = {"stem_pool": "stem_pool"}
+    for b, n_layers in enumerate(blocks, start=1):
+        names[f"dense_block{b}"] = f"dense{b}_layer{n_layers}_concat"
+        if b < len(blocks):
+            names[f"transition{b}"] = f"transition{b}_pool"
+    return {
+        key: [int(model.get_layer(name).output.shape[1]), int(model.get_layer(name).output.shape[-1])]
+        for key, name in names.items()
+    }
+
+
+def _parse_dense_blocks(text: str) -> tuple[int, ...]:
+    """'6,12,16' -> (6, 12, 16)."""
+    try:
+        blocks = tuple(int(part) for part in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected comma-separated integers, got {text!r}")
+    if not blocks or min(blocks) < 1:
+        raise argparse.ArgumentTypeError(f"every block needs at least 1 layer, got {text!r}")
+    return blocks
 
 
 def _all_layers(model: keras.Model) -> list:
@@ -727,9 +820,9 @@ def _prepare_output_dir(output_dir: Path, config: dict[str, Any]) -> dict[str, A
     if config_path.exists():
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         changed = {
-            key: (saved.get(key, RESUME_DEFAULTS.get(key)), config[key])
+            key: (saved.get(key, RESUME_DEFAULTS.get(key)), config.get(key, RESUME_DEFAULTS.get(key)))
             for key in RESUME_KEYS
-            if saved.get(key, RESUME_DEFAULTS.get(key)) != config[key]
+            if saved.get(key, RESUME_DEFAULTS.get(key)) != config.get(key, RESUME_DEFAULTS.get(key))
         }
         if changed:
             raise ValueError(
@@ -813,6 +906,8 @@ def train_resnet(
     recipe: str = "new",
     cnn_summary: Path | None = None,
     plain_only: bool = False,
+    dense_blocks: tuple[int, ...] | None = None,
+    growth: int | None = None,
 ) -> dict[str, Any]:
     """Train one configuration. ``None`` settings take the recipe's default:
     new = batch 128, lr 0.1, label smoothing 0.1, weight decay 5e-4, 5 warmup
@@ -829,11 +924,20 @@ def train_resnet(
         if value not in choices:
             raise ValueError(f"--{name} must be one of {choices}, got {value!r}")
     cnn_hp = None
-    if arch == "resnet18":
+    if arch != "densenet" and (dense_blocks is not None or growth is not None):
+        raise ValueError("--dense-blocks/--growth apply to --arch densenet only")
+    if arch in ("resnet18", "densenet"):
         if head is not None:
             raise ValueError("--head applies to --arch searched_cnn only")
         if recipe == "old":
             raise ValueError("--recipe old is the searched CNN's training; use --arch searched_cnn")
+        if arch == "densenet":
+            if width_mult != 1.0:
+                raise ValueError("--width-mult applies to resnet18; use --growth for densenet")
+            dense_blocks = DENSENET_BLOCKS if dense_blocks is None else tuple(dense_blocks)
+            growth = DENSENET_GROWTH if growth is None else growth
+            if not dense_blocks or min(dense_blocks) < 1 or growth < 1:
+                raise ValueError("--dense-blocks needs layer counts >= 1 and --growth >= 1")
     else:
         head = head or "flatten_dense"
         if head not in HEADS:
@@ -885,6 +989,9 @@ def train_resnet(
         )
     elif arch == "searched_cnn":
         config["optimizer"] += "; model L2 kernel regularizer removed"
+    if arch == "densenet":   # only here, so the other archs' run_config.json is unchanged
+        config["dense_blocks"] = list(dense_blocks)
+        config["growth"] = growth
     state = _prepare_output_dir(output_dir, config)
 
     keras.mixed_precision.set_global_policy("mixed_float16" if mixed_precision else "float32")
@@ -915,6 +1022,12 @@ def train_resnet(
         sizes = feature_map_sizes(model)
         param_count = int(model.count_params())
         print(f"Parameters: {param_count:,}; feature maps {sizes}")
+    elif arch == "densenet":
+        model = build_densenet(num_classes, dense_blocks, growth, dropout, mean, variance)
+        sizes = densenet_feature_maps(model, dense_blocks)
+        param_count = int(model.count_params())
+        print(f"Parameters: {param_count:,} (densenet, blocks {list(dense_blocks)}, growth "
+              f"{growth}); feature maps [size, channels] {sizes}")
     else:
         other = "gap" if head == "flatten_dense" else "flatten_dense"
         other_head_params = int(build_searched_cnn(num_classes, cnn_hp, other)[0].count_params())
@@ -1125,6 +1238,10 @@ def main() -> None:
     parser.add_argument("--split-dir", type=Path, default=BASE / "splits")
     parser.add_argument("--images-dir", type=Path, default=BASE / "preprocessed_data" / "images")
     parser.add_argument("--arch", choices=ARCHS, default="resnet18")
+    parser.add_argument("--dense-blocks", type=_parse_dense_blocks, default=None,
+                        help="densenet: dense layers per block, e.g. 6,12,16 (the default)")
+    parser.add_argument("--growth", type=int, default=None,
+                        help=f"densenet: growth rate (default {DENSENET_GROWTH})")
     parser.add_argument("--head", choices=HEADS, default=None,
                         help="searched_cnn only (default flatten_dense = the original head)")
     parser.add_argument("--cnn-summary", type=Path, default=None,
@@ -1168,6 +1285,7 @@ def main() -> None:
         dropout=args.dropout, mixed_precision=args.mixed_precision,
         arch=args.arch, head=args.head, aug=args.aug, recipe=args.recipe,
         cnn_summary=args.cnn_summary, plain_only=args.plain_only,
+        dense_blocks=args.dense_blocks, growth=args.growth,
     )
 
 
